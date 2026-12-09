@@ -25,7 +25,7 @@ VaniVoice AI runs on **Node.js 22+ native ESM TypeScript execution** (`"start": 
 
 ## 3. Single Authoritative SQLite Store, Backup/Restore CLI & Firestore Auth/Directory
 
-- **Authoritative Server Persistence (`./data/vanivoice.db` or `DATA_DIR`)**: SQLite runs with `PRAGMA journal_mode = WAL`, `busy_timeout = 5000`, `foreign_keys = ON`, and a partial unique index preventing concurrent confirmed double-bookings. Mount a persistent volume at `/app/data` (or set `DATA_DIR`); production startup fails fast if the data directory is unwritable unless `ALLOW_EPHEMERAL_TMP_DB=true` is explicitly set. An automatic expiry worker sweeps `call_logs`, `handoff_tickets` (30d), `integration_deliveries` (30d), `support_tickets` (90d), `appointments` (90d), and stale `pending_actions` (24h) on startup and every 15 minutes.
+- **Authoritative Server Persistence (`./data/vanivoice.db` or `DATA_DIR`)**: SQLite runs with `PRAGMA journal_mode = WAL`, `busy_timeout = 5000`, `foreign_keys = ON`, and a partial unique index preventing concurrent confirmed double-bookings. Mount a persistent volume at `/app/data` (the image declares it as a `VOLUME`) or set `DATA_DIR`; production startup fails fast if the data directory is unwritable unless `ALLOW_EPHEMERAL_TMP_DB=true` is explicitly set. An automatic expiry worker sweeps `call_logs`, `handoff_tickets` (30d), `integration_deliveries` (30d), `support_tickets` (90d), `appointments` (90d), and stale `pending_actions` (24h) on startup and every 15 minutes.
 - **Online Backup & Integrity-Checked Restore (`scripts/db-backup.mjs`)**:
   ```bash
   # Hot backup via SQLite VACUUM INTO -> data/backups/vanivoice-<timestamp>.db
@@ -50,7 +50,8 @@ VaniVoice AI runs on **Node.js 22+ native ESM TypeScript execution** (`"start": 
 | `CSP_FRAME_ANCESTORS` | Optional (`'self' ...`) | Server-only | Controls `Content-Security-Policy` `frame-ancestors` (set `'self'` in strict standalone prod) |
 | `TRUST_PROXY` | Optional (`false`) | Server-only | Set `true` only behind a trusted reverse proxy / load balancer so `req.ip` honors `X-Forwarded-For` safely |
 | `WEBHOOK_SIGNING_SECRET` | Optional (required for webhooks without per-tenant secret) | Server-only | Dedicated HMAC-SHA256 signing secret for outbound webhooks (never falls back to `SESSION_SECRET`) |
-| `WEBHOOK_ENCRYPTION_KEY` | Optional (falls back to `SESSION_SECRET`) | Server-only | AES-256-GCM master key used to encrypt per-tenant `webhookConfig.signingSecret` values at rest |
+| `WEBHOOK_ENCRYPTION_KEY` | **Required in production** (32+ chars) | Server-only | AES-256-GCM master key for per-tenant webhook secrets at rest. Independent of `SESSION_SECRET`. On the first boot after upgrading keep `SESSION_SECRET` unchanged: it is used once to migrate older secrets. Back this key up |
+| `SEED_DEMO` | Optional (`false`) | Server-only | Seeds four sample tenants and two sample logs into an empty database. Dev seeds by default; production only when `true` |
 | `DATA_DIR` | Optional (`./data`) | Server-only | Persistent directory for `vanivoice.db` and `scripts/db-backup.mjs` backups |
 | `ALLOW_EPHEMERAL_TMP_DB` | Optional (`false`) | Server-only | Set `true` only if intentionally allowing `/tmp` fallback when `DATA_DIR` is read-only |
 | `ALLOW_LOCAL_WEBHOOKS` | Optional (`false`) | Server-only | Keep `false` in production (SSRF + DNS-rebinding protection); `true` only for local/automated testing |

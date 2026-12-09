@@ -16,7 +16,7 @@ VaniVoice AI isolates every company behind a validated `TenantConfig` (`src/util
 
 ## 2. Knowledge Retrieval (`src/utils/ragEngine.ts`)
 
-1. Cross-lingual keyword and synonym expansion matches English, Odia, Hindi, and Hinglish concepts and extracts complete-sentence excerpts (`extractRelevantSentences`).
+1. Lexical retrieval (token overlap with a hand-written cross-lingual synonym list; it is not BM25 and uses no embeddings) matches English, Odia, Hindi, and Hinglish concepts and extracts complete-sentence excerpts (`extractRelevantSentences`).
 2. `POST /api/turn` merges top RAG matches (score `>= 0.15`) with a bounded `4000`-character digest of remaining tenant documents (`buildTenantSystemInstruction`), preventing prompt bloat even on larger tenant knowledge bases.
 
 ---

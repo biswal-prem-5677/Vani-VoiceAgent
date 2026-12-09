@@ -32,15 +32,15 @@ Kalinga Care Multispeciality Clinic (Bhubaneswar, Odisha) handles high daily fro
 ---
 
 ## 4. Reference Pilot Acceptance Gates & Real-Session Telemetry (`GET /api/metrics/operational`)
-The targets below serve as acceptance gates for a clinic deployment; in the local prototype workspace, `computeOperationalMetrics` excludes synthetic sample seed records and computes KPIs strictly from real completed caller sessions:
+This is a reference scenario with simulated data, not a report of a live pilot. The targets below are acceptance gates a real clinic deployment should be measured against; `computeServerOperationalMetrics` computes the KPIs only from server-recorded turn events, handoffs, appointments and deliveries:
 
 | KPI | Reference Pilot Target | Measurement Endpoint |
 | --- | --- | --- |
 | Self-Service Containment Rate | >= 65% target on routine OPD/FAQ turns | `GET /api/metrics/operational` (`containmentRatePct`) |
-| Safety Fast-Path Routing Recall | 100% deterministic coverage (plus `14416` self-harm guard) | `POST /api/benchmark/run` & unit suite |
-| Slot Collision Rate | 0% confirmed double-bookings + OPD slot validation | Partial unique index + `BEGIN IMMEDIATE` + `isValidClinicSlot` |
+| Safety Fast-Path Routing Recall | Measured on a gold set (`src/utils/safety.gold.test.ts`); target >= 98% on a clinician-reviewed set before any real use. The rule layer is not exhaustive, so a model-based second layer is still planned | Gold-set unit test |
+| Slot Collision Rate | 0 confirmed double-bookings | Canonical IST `slot_key` + partial unique index + `BEGIN IMMEDIATE` (`src/utils/slotTime.ts`) |
 | Webhook Delivery Success | >= 98% target with async outbox + auto-retry + replay | `integration_deliveries` (`webhookSuccessRatePct`) |
-| P95 Turnaround Latency | < 2,000 ms (live) / < 150 ms (safety fast-path) | Per-turn `p95LatencyMs` & metric summary |
+| P95 Turnaround Latency | Target < 2,000 ms live / < 150 ms safety fast-path. Not yet met or measured end to end: the model path has no overall deadline and speech is browser-side | Server-recorded `p95LatencyMs` (server time only) |
 
 ---
 

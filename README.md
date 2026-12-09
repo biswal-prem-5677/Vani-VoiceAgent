@@ -17,9 +17,10 @@ VaniVoice AI is a full-stack multilingual, multi-tenant voice agent platform sup
 | [Technical Architecture](docs/ARCHITECTURE.md) | End-to-end voice turn pipeline, single data-plane boundary, Firebase OIDC + tenant-scoped Firestore RBAC, & Node 22 ESM |
 | [REST API Reference](docs/API.md) | Auth/OIDC/governance endpoints, `/api/health` vs `/api/diagnostics`, CSP headers, scoped tenant/log/handoff/appointment/metrics routes |
 | [Multi-Tenant & Tool Guide](docs/MULTI_TENANT_AND_TOOLS.md) | Tenant isolation, allowlisted server tools, exact `paramsHash` + immutable `actionId` confirmations, & clinic slot ledger |
-| [FDE Pilot Case Study](docs/CASE_STUDY_KALINGA_CLINIC.md) | Kalinga Care Multispeciality Clinic pilot design, KPIs, non-HIPAA boundary, & rollout/rollback checklist |
+| [Reference Scenario: Kalinga Care Clinic](docs/CASE_STUDY_KALINGA_CLINIC.md) | A simulated clinic deployment: design, target KPIs, data-protection boundary, & rollout/rollback checklist (not a live pilot) |
 | [New Tenant in 30 Minutes](docs/NEW_TENANT_PLAYBOOK.md) | FDE onboarding playbook: tenant cloning, webhook HMAC signing, `.ics` export, and smoke checks |
 | [Privacy, Consent & Safety](docs/PRIVACY_AND_SAFETY.md) | Tenant-aware 112 emergency fast-path, SSRF-guarded webhooks, 30d/90d expiry, & atomic session deletion |
+| [Known Limitations](docs/KNOWN_LIMITATIONS.md) | What is not implemented or still weak: real-time voice, real integrations, doctor schedules, model-based safety layer. Read before relying on it |
 | [Deployment & Operations](docs/DEPLOYMENT.md) | Multi-stage `Dockerfile`, `.dockerignore`, SQLite `VACUUM INTO` backup/restore CLI, mandatory secrets, & Ubuntu + Windows CI |
 
 ---
@@ -36,9 +37,9 @@ VaniVoice AI is a full-stack multilingual, multi-tenant voice agent platform sup
   - **CSP & Structured JSON Logging (`src/utils/logger.ts`)**: Every response sets strict `Content-Security-Policy` (`frame-ancestors`, `object-src 'none'`, `base-uri 'self'`) and emits deep-redacted structured JSON logs scrubbing Bearer/JWT/API key tokens.
   - **Code-Split Production Bundle (`vite.config.ts`, `src/App.tsx`)**: Secondary admin tabs/modals are lazy-loaded with `React.lazy`, and `firebase`, `motion`, and `lucide-react` are split into dedicated Rollup chunks.
 - **External Integrations, Safety Routing & Server-Enforced Confirmations**:
-  - **RFC-5545 `.ics` Invites & AES-256-GCM Encrypted SSRF-Guarded Webhooks (`src/utils/externalIntegration.ts`)**: Tenant webhook signing secrets are encrypted at rest (`enc:v1:`), outbound URLs block private/loopback/DNS-rebind/TEST-NET IPs, and `verifyWebhookSignature` enforces a 300s replay timestamp window by default.
-  - **Server-Derived Confirmations & Slot Validation (`src/utils/actionConfirmation.ts`)**: Consequential `confirmed` actions are derived strictly server-side from the caller's latest message (`evaluateUserConfirmation`, blocking negations and same-request self-confirmations), validated against OPD slots (`isValidClinicSlot`), and guarded by `paramsHash` + SQLite partial unique indexing.
-  - **Speech Synthesis & Honest Telemetry (`src/utils/operationalMetrics.ts`)**: Browser Web Speech API runs client-side with honest fallback notice when native Odia (`or-IN`) voices are unavailable on the host OS; operational KPIs aggregate strictly from real non-sample sessions.
+  - **RFC-5545 `.ics` Invites & AES-256-GCM Encrypted SSRF-Guarded Webhooks (`src/utils/externalIntegration.ts`)**: Tenant webhook signing secrets are encrypted at rest (`enc:v1:`), outbound URLs are resolved once, rejected if any address is private, loopback, link-local, CGNAT, TEST-NET or an IPv6 form that embeds one (IPv4-mapped, NAT64, 6to4, Teredo), and delivery then connects only to the validated address (no second DNS lookup, no redirects). `verifyWebhookSignature` enforces a 300s replay timestamp window by default.
+  - **Server-Derived Confirmations & Slot Validation (`src/utils/actionConfirmation.ts`)**: Consequential `confirmed` actions are derived strictly server-side from the caller's latest message (`evaluateUserConfirmation`, blocking negations and same-request self-confirmations), validated against the offered OPD slots, and guarded by `paramsHash`. Slot wording is resolved to a real IST date and time (`src/utils/slotTime.ts`), so "Tomorrow 10:00 AM" and "Wednesday 10:00 AM" are the same slot, and a SQLite partial unique index on `(tenant, doctor, slot_key)` prevents double bookings.
+  - **Speech Synthesis & Honest Telemetry (`src/utils/operationalMetrics.ts`)**: Browser Web Speech API runs client-side with honest fallback notice when native Odia (`or-IN`) voices are unavailable on the host OS; operational KPIs are computed only from facts the server recorded itself (`turn_events`, handoff tickets, appointments, webhook deliveries); fields posted by the browser never feed a KPI.
 
 ---
 
