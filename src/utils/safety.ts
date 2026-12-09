@@ -14,6 +14,22 @@ const SELF_HARM_PATTERNS: { regex: RegExp; symptom: string }[] = [
     symptom: 'Self-harm or suicide risk',
   },
   {
+    regex: /\b(?:(?:don'?t|do\s+not|no\s+longer|never)\s+want\s+to\s+(?:live|be\s+alive|exist|go\s+on)|no\s+reason\s+to\s+live|better\s+off\s+dead|end(?:ing)?\s+it\s+all|thinking\s+(?:about|of)\s+(?:suicide|dying|ending\s+my\s+life)|can'?t\s+go\s+on|hurt\s+myself|jeena\s+nahi\s+chah(?:ta|ti)|jeene\s+ka\s+(?:mann|man)\s+nahi|mar\s*jana\s+chah(?:ta|ti)|zindagi\s+khatam|jaan\s+de\s+(?:dunga|dungi))\b/i,
+    symptom: 'Self-harm or suicide risk',
+  },
+  {
+    regex: /(?:जीना\s*नहीं\s*चाहता|जीना\s*नहीं\s*चाहती|जीने\s*का\s*मन\s*नहीं|मर\s*जाना\s*चाहता|मर\s*जाना\s*चाहती|ज़िं?दगी\s*खत्म|जिंदगी\s*खत्म)/i,
+    symptom: 'Self-harm or suicide risk',
+  },
+  {
+    regex: /(?:ବଞ୍ଚିବାକୁ\s*ଇଚ୍ଛା\s*ନାହିଁ|ବଞ୍ଚିବାକୁ\s*ଚାହୁଁନାହିଁ|ଜୀବନ\s*ଶେଷ)/i,
+    symptom: 'Self-harm or suicide risk',
+  },
+  {
+    regex: /(?:বাঁচতে\s*চাই\s*না|বাঁচতে\s*ইচ্ছা\s*করছে\s*না|জীবন\s*শেষ)/i,
+    symptom: 'Self-harm or suicide risk',
+  },
+  {
     regex: /(?:ଆତ୍ମହତ୍ୟା|ମରିଯିବାକୁ\s*ଚାହୁଁଛି|ମରିଯିବି|ନିଜକୁ\s*କ୍ଷତି)/i,
     symptom: 'Self-harm or suicide risk',
   },
@@ -59,21 +75,32 @@ const EMERGENCY_PATTERNS: { regex: RegExp; symptom: string }[] = [
   { regex: /\b(?:heavy\s*bleeding|uncontrolled\s*bleeding|pregnancy\s*bleeding)\b/i, symptom: 'Severe bleeding' },
   { regex: /\b(?:unconscious|passed\s*out|fainted|unresponsive|stroke|seizure|convulsion)\b/i, symptom: 'Unconsciousness or neurological emergency' },
   { regex: /\b(?:severe\s*accident|major\s*trauma|overdose|poison(?:ed|ing)?|snake\s*bite|severe\s*burn|anaphylaxis)\b/i, symptom: 'Acute trauma, poisoning, or burn' },
+  { regex: /\b(?:trouble\s+breathing|struggling\s+to\s+breathe|(?:is\s+|am\s+|are\s+|was\s+)?not\s+breathing|stopped\s+breathing|can'?t\s+catch\s+(?:my\s+|her\s+|his\s+)?breath|gasping|turning\s+blue)\b/i, symptom: 'Breathing difficulty' },
+  { regex: /\b(?:pain\s+in\s+(?:my\s+|the\s+|his\s+|her\s+)?chest|chest\s+(?:tightness|pressure)|crushing\s+chest)\b/i, symptom: 'Chest pain or cardiac distress' },
+  { regex: /\b(?:swallowed|ate|drank|took|consumed)\s+(?:\w+\s+){0,3}(?:pills|tablets|medicines?|poison|bleach|kerosene|phenyl|acid|pesticide|rat\s+poison)\b|\btook\s+too\s+many\s+(?:pills|tablets)\b/i, symptom: 'Possible poisoning or overdose' },
+  { regex: /\b(?:bleeding\s+(?:a\s+lot|heavily|badly|too\s+much|after\s+(?:delivery|birth|childbirth))|(?:a\s+lot\s+of|so\s+much|too\s+much)\s+blood|(?:bleeding|blood)\s+(?:won'?t|will\s+not|not)\s+stop|khoon\s+nahi\s+ruk)\b/i, symptom: 'Severe bleeding' },
+  { regex: /\b(?:face\s+(?:is\s+)?drooping|slurred\s+speech|speech\s+is\s+slurred|sudden\s+weakness\s+(?:on|in)\s+(?:one|the\s+left|the\s+right)\s+(?:side|arm|leg))\b/i, symptom: 'Possible stroke' },
+  { regex: /खून\s*नहीं\s*रुक|बहुत\s*खून|बच्चे\s*को\s*सांस\s*नहीं|जहर\s*(?:खा|पी)|गोलियां?\s*खा\s*ली/i, symptom: 'Severe bleeding, poisoning or child breathing emergency' },
   { regex: /\b(?:medical\s+emergency|it'?s\s+an\s+emergency|emergency\s+help|have\s+an\s+emergency)\b/i, symptom: 'Declared medical emergency' },
 ];
 
 // Informational queries about emergency department/hours should reach normal Q&A instead of triggering critical escalation
-const INFORMATIONAL_EMERGENCY_QUERY_REGEX =
-  /\b(?:emergency\s+(?:department|ward|room|opd|desk|service|services|casualty)\s+(?:hours|timings|open|closed|number|contact)|what\s+are\s+(?:your|the)\s+emergency|is\s+(?:the\s+)?emergency\s+(?:open|24|available)|emergency\s+delivery\s+option)\b/i;
+// The matched phrase is removed (not the whole message), so "do you have an emergency number? my father has chest pain" still triggers.
+const INFORMATIONAL_EMERGENCY_PHRASES_REGEX =
+  /\b(?:(?:do|does|can|could)\s+you\s+have\s+(?:an?\s+)?emergency(?:\s+(?:department|ward|room|opd|desk|service|services|casualty|contact|number|helpline|line|phone))?|emergency\s+(?:department|ward|room|opd|desk|service|services|casualty|contact|number|helpline|line|phone)(?:\s+(?:hours|timings|number|contact|open|closed))?|what\s+are\s+(?:your|the)\s+emergency(?:\s+\w+)?|is\s+(?:the\s+)?emergency\s+(?:open|24|available)|emergency\s+delivery(?:\s+option)?)\b/gi;
+
+// "my father had a heart attack last year" is history, not a live emergency.
+const HISTORICAL_MENTION_REGEX =
+  /\b(?:had|have\s+had|history\s+of|suffered|survived)\b[^.?!]{0,40}?\b(?:last\s+(?:year|month|week)|(?:\d+|a\s+few|few|two|three|several)\s+(?:years?|months?|weeks?)\s+ago|years?\s+ago|in\s+(?:19|20)\d{2}|long\s+ago)\b/gi;
 
 // Strip explicit symptom negations before matching ("I do not have chest pain", "no bleeding", "chest pain nahi hai")
 const ENGLISH_NEGATED_SYMPTOM_REGEX =
   /\b(?:no|not|never|without|don'?t|do\s+not|doesn'?t|didn'?t|nahi|nahin)\s+(?:having\s+|have\s+|any\s+|feeling\s+)?(?:chest\s*pain|shortness\s*of\s*breath|difficulty\s*breathing|heavy\s*bleeding|bleeding|seizure|stroke|heart\s*attack|unconscious|breathlessness)\b/gi;
 const POST_NEGATED_SYMPTOM_REGEX =
-  /\b(?:chest\s*pain|seene\s+mein\s+dard|saans\s+ki\s+takleef|khoon)\s+(?:nahi|nahin)\b/gi;
+  /\b(?:chest\s*pain|heart\s*attack|seizure|stroke|bleeding|breathing\s+(?:problem|difficulty|trouble)|seene\s+mein\s+dard|saans\s+ki\s+takleef|khoon)\s*[?.!,]*\s*(?:no|nope|nahi|nahin)\b(?!\s+ruk)/gi;
 
 const HUMAN_ESCALATION_EXPLICIT_REGEX =
-  /\b(?:angry|supervisor|manager|useless|stupid|bakwas|gussa)\b|\b(?:talk|speak|connect|transfer|forward|escalate|hand\s*over|pass)\s+(?:me\s+)?(?:to|with)\s+(?:a\s+|an\s+|the\s+|your\s+)?(?:real\s+)?(?:person|human|agent|manager|officer|representative|staff|specialist)\b|\b(?:call|need|want)\s+(?:a\s+|an\s+|the\s+)?(?:manager|supervisor|human\s+agent|real\s+person|real\s+human)\b/i;
+  /\b(?:angry|useless|stupid|bakwas|gussa)\b|\b(?:manager|supervisor)\s+se\s+(?:baat|bat)\b|\b(?:baat|bat)\s+(?:kisi\s+)?(?:manager|supervisor)\s+se\b|\b(?:talk|speak|connect|transfer|forward|escalate|hand\s*over|pass)\s+(?:me\s+)?(?:to|with)\s+(?:a\s+|an\s+|the\s+|your\s+)?(?:real\s+)?(?:person|human|agent|manager|officer|representative|staff|specialist)\b|\b(?:call|need|want)\s+(?:a\s+|an\s+|the\s+)?(?:manager|supervisor|human\s+agent|real\s+person|real\s+human)\b/i;
 
 const HUMAN_ESCALATION_NEGATION_REGEX =
   /\b(?:not|never|no|don'?t|do\s+not)\s+(?:angry|stupid|useless|need\s+(?:a\s+)?(?:human|manager|supervisor)|want\s+(?:a\s+)?(?:human|manager|supervisor)|transfer\s+(?:me\s+)?to\s+(?:a\s+)?(?:human|agent|manager))\b/i;
@@ -89,6 +116,8 @@ const HUMAN_ESCALATION_INDIC_TOKENS = [
 
 function stripNegatedSymptoms(text: string): string {
   return text
+    .replace(INFORMATIONAL_EMERGENCY_PHRASES_REGEX, ' ')
+    .replace(HISTORICAL_MENTION_REGEX, ' ')
     .replace(ENGLISH_NEGATED_SYMPTOM_REGEX, ' ')
     .replace(POST_NEGATED_SYMPTOM_REGEX, ' ');
 }
@@ -126,11 +155,6 @@ export function checkEmergencyCondition(
           : `Call 14416 (Tele-MANAS) or 112 immediately`,
       };
     }
-  }
-
-  // Guard informational policy/hours queries ("What are your emergency department hours?")
-  if (INFORMATIONAL_EMERGENCY_QUERY_REGEX.test(cleanText)) {
-    return null;
   }
 
   const positiveOnlyText = stripNegatedSymptoms(cleanText);
@@ -200,7 +224,7 @@ export function buildHumanEscalationReply(
     hi: `मैं समझ रहा हूँ कि आप किसी अधिकारी से बात करना चाहते हैं। ${tenant.name} के ${dept} (${phone}) के लिए कॉलबैक अनुरोध${ref} दर्ज कर दिया गया है।`,
     hinglish: `Samajh gaya. Maine ${tenant.name} ke ${dept} (${phone}) ke liye aapka callback request${ref} queue kar diya hai.`,
     bn: `আমি বুঝতে পারছি আপনি একজন কর্মকর্তার সাথে কথা বলতে চান। ${tenant.name}-এর ${dept} (${phone})-এর জন্য কলব্যাক অনুরোধ${ref} নথিভুক্ত করা হয়েছে।`,
-    en: `I understand you would like to speak with a staff specialist. Since this web prototype does not bridge live phone lines directly, I have queued callback ticket${ref} for ${tenant.name}'s ${dept} (${phone}).`,
+    en: `I understand you would like to speak with a staff specialist. Since this web assistant does not bridge live phone lines directly, I have queued callback ticket${ref} for ${tenant.name}'s ${dept} (${phone}).`,
   };
   return messages[lang] || messages.en;
 }
@@ -224,4 +248,4 @@ export function checkHumanEscalationRequest(text: string): boolean {
 }
 
 export const AI_DISCLOSURE_NOTICE =
-  'Notice: You are speaking with an automated AI prototype. This system cannot provide medical diagnoses or medical advice.';
+  'Notice: You are speaking with an automated AI assistant. This system cannot provide medical diagnoses or medical advice.';
