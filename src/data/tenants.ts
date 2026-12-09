@@ -91,9 +91,10 @@ export const INITIAL_TENANTS: TenantConfig[] = [
         id: 't_slot',
         name: 'check_slot_availability',
         displayName: 'Check Doctor Slots',
-        description: 'Checks real-time vacant appointments for today or tomorrow.',
+        description: 'Lists open appointment slots for a doctor on a given day (Today, Tomorrow, or Monday-Saturday).',
         parameters: [
           { name: 'doctor', type: 'string', description: 'Doctor or department name', required: true },
+          { name: 'day', type: 'string', description: 'Day to check: Today, Tomorrow, or a weekday. Omit for the next open slots.', required: false },
         ],
         handlerType: 'mock_appointment',
       },

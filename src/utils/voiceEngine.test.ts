@@ -1,3 +1,9 @@
+import {
+  availableSlotLabels,
+  normalizeDoctorKey,
+  resolveClinicSlot,
+  slotKeyForStoredRow,
+} from './slotTime.ts';
 import test from 'node:test';
 import assert from 'node:assert';
 import { detectLanguage } from './languageDetector.ts';
@@ -38,13 +44,12 @@ import {
 import {
   canonicalizeToolParams,
   verifyProductionSecurityConfig,
-  computeAvailableSlots,
-  isSlotAlreadyBooked,
   isValidClinicSlot,
   evaluateUserConfirmation,
 } from './actionConfirmation.ts';
 import {
   isBlockedIpAddress,
+  resolveAndValidateOutboundWebhookUrl,
   validateOutboundWebhookUrl,
   signWebhookPayload,
   verifyWebhookSignature,
@@ -52,7 +57,7 @@ import {
   encryptSecretAtRest,
   decryptSecretAtRest,
 } from './externalIntegration.ts';
-import { computeOperationalMetrics } from './operationalMetrics.ts';
+import { computeOperationalMetrics, computeServerOperationalMetrics, type TurnEventRecord } from './operationalMetrics.ts';
 import { INITIAL_TENANTS } from '../data/tenants.ts';
 
 const clinicTenant = INITIAL_TENANTS[0];
@@ -161,7 +166,7 @@ test('Tools: book_appointment fails when required parameters are missing', () =>
   // Missing patient name
   const result2 = executeTenantTool(
     'book_appointment',
-    { doctor: 'Dr. Jena', slot: 'Tomorrow 10:30 AM' },
+    { doctor: 'Dr. Jena', slot: 'Monday 10:00 AM' },
     'Kalinga Care Clinic',
     'en'
   );
@@ -172,7 +177,7 @@ test('Tools: book_appointment fails when required parameters are missing', () =>
 test('Tools: book_appointment requires confirmation before confirming', () => {
   const unconfirmed = executeTenantTool(
     'book_appointment',
-    { doctor: 'Dr. Jena (Cardiology)', slot: 'Tomorrow 10:30 AM', patientName: 'Alex' },
+    { doctor: 'Dr. Jena (Cardiology)', slot: 'Monday 10:00 AM', patientName: 'Alex' },
     'Kalinga Care Clinic',
     'en'
   );
@@ -181,7 +186,7 @@ test('Tools: book_appointment requires confirmation before confirming', () => {
 
   const confirmed = executeTenantTool(
     'book_appointment',
-    { doctor: 'Dr. Jena (Cardiology)', slot: 'Tomorrow 10:30 AM', patientName: 'Alex', confirmed: true },
+    { doctor: 'Dr. Jena (Cardiology)', slot: 'Monday 10:00 AM', patientName: 'Alex', confirmed: true },
     'Kalinga Care Clinic',
     'en'
   );
@@ -321,7 +326,7 @@ test('Gemini Turn Builder: Includes full tenant KB, instructions against scripte
 
   const updatedMem = extractMemoryUpdatesFromToolCall(
     'book_appointment',
-    { doctor: 'Dr. Jena (Cardiology)', slot: 'Tomorrow 10:30 AM', patientName: 'Rajesh', confirmed: true },
+    { doctor: 'Dr. Jena (Cardiology)', slot: 'Monday 10:00 AM', patientName: 'Rajesh', confirmed: true },
     {
       success: true,
       toolName: 'book_appointment',
@@ -458,7 +463,17 @@ test('Production Startup Guard: Blocks missing SESSION_SECRET or admin protectio
     hasExistingSuperAdmin: false,
   });
   assert.strictEqual(prodMissingAll.ok, false);
-  assert.strictEqual(prodMissingAll.errors.length, 2);
+  assert.strictEqual(prodMissingAll.errors.length, 3, 'SESSION_SECRET, admin protection and WEBHOOK_ENCRYPTION_KEY');
+
+  const prodNoWebhookKey = verifyProductionSecurityConfig({
+    isDev: false,
+    sessionSecret: 'a'.repeat(32),
+    adminPasscode: '',
+    bootstrapToken: 'boot-123',
+    hasExistingSuperAdmin: false,
+  });
+  assert.strictEqual(prodNoWebhookKey.ok, false);
+  assert.ok(prodNoWebhookKey.errors.some(e => e.includes('WEBHOOK_ENCRYPTION_KEY')));
 
   const prodValid = verifyProductionSecurityConfig({
     isDev: false,
@@ -466,16 +481,105 @@ test('Production Startup Guard: Blocks missing SESSION_SECRET or admin protectio
     adminPasscode: '',
     bootstrapToken: 'boot-123',
     hasExistingSuperAdmin: false,
+    webhookEncryptionKey: 'w'.repeat(32),
   });
   assert.strictEqual(prodValid.ok, true);
   assert.strictEqual(prodValid.errors.length, 0);
+
+  const prodRisky = verifyProductionSecurityConfig({
+    isDev: false,
+    sessionSecret: 'a'.repeat(32),
+    adminPasscode: 'short-pass',
+    bootstrapToken: '',
+    hasExistingSuperAdmin: false,
+    webhookEncryptionKey: 'w'.repeat(32),
+    allowLocalWebhooks: true,
+  });
+  assert.strictEqual(prodRisky.ok, true);
+  assert.ok(prodRisky.warnings.some(w => w.includes('ALLOW_LOCAL_WEBHOOKS')));
+  assert.ok(prodRisky.warnings.some(w => w.includes('ADMIN_PASSCODE')));
 });
 
-test('Clinic Slot Ledger Helpers: Filters booked slots and detects double booking', () => {
-  const open = computeAvailableSlots(['10:00 AM', '04:00 pm']);
-  assert.deepStrictEqual(open, ['11:30 AM', '05:30 PM']);
-  assert.strictEqual(isSlotAlreadyBooked(' 10:00  am ', ['10:00 AM']), true);
-  assert.strictEqual(isSlotAlreadyBooked('11:30 AM', ['10:00 AM']), false);
+// Fixed clock for slot tests: Monday 30 Nov 2026, 13:30 IST (08:00 UTC).
+const SLOT_NOW = Date.UTC(2026, 10, 30, 8, 0, 0);
+
+test('Slot identity: different wording for the same real time resolves to one canonical key', () => {
+  const tomorrow = resolveClinicSlot('Tomorrow 10:00 AM', SLOT_NOW);
+  const weekday = resolveClinicSlot('Tuesday 10:00 AM', SLOT_NOW);
+  const spaced = resolveClinicSlot('  tuesday   10:00   am ', SLOT_NOW);
+  const noMinutes = resolveClinicSlot('Tuesday at 10 am', SLOT_NOW);
+  assert.strictEqual(tomorrow.valid, true);
+  assert.strictEqual(tomorrow.key, '2026-12-01 10:00');
+  assert.strictEqual(weekday.key, tomorrow.key);
+  assert.strictEqual(spaced.key, tomorrow.key);
+  assert.strictEqual(noMinutes.key, tomorrow.key);
+  assert.notStrictEqual(resolveClinicSlot('Tuesday 11:30 AM', SLOT_NOW).key, tomorrow.key);
+});
+
+test('Slot identity: rejects stray words, unoffered times, Sundays, past times and two days', () => {
+  assert.strictEqual(resolveClinicSlot('Tomorrow 10:00 AM extra words', SLOT_NOW).valid, false);
+  assert.strictEqual(resolveClinicSlot('Tomorrow 3:17 AM', SLOT_NOW).valid, false);
+  assert.strictEqual(resolveClinicSlot('banana', SLOT_NOW).valid, false);
+  assert.strictEqual(resolveClinicSlot('Tomorrow 10:30 AM', SLOT_NOW).valid, false, '10:30 AM is not an offered slot');
+  assert.strictEqual(resolveClinicSlot('Sunday 10:00 AM', SLOT_NOW).valid, false);
+  assert.strictEqual(resolveClinicSlot('Today 10:00 AM', SLOT_NOW).valid, false, '10:00 IST has already passed at 13:30 IST');
+  assert.strictEqual(resolveClinicSlot('Today 05:30 PM', SLOT_NOW).valid, true);
+  assert.strictEqual(resolveClinicSlot('Today Tomorrow 10:00 AM', SLOT_NOW).valid, false);
+  // Saturday evening: "tomorrow" is a Sunday, which is closed.
+  const saturdayEvening = Date.UTC(2026, 11, 5, 12, 0, 0);
+  assert.strictEqual(resolveClinicSlot('Tomorrow 10:00 AM', saturdayEvening).valid, false);
+  // Omitted day = next occurrence, skipping Sunday.
+  assert.strictEqual(resolveClinicSlot('10:00 AM', saturdayEvening).key, '2026-12-07 10:00');
+});
+
+test('Slot identity: doctor names and availability are canonical', () => {
+  assert.strictEqual(normalizeDoctorKey('Dr. Jena (Cardiology)'), 'jena');
+  assert.strictEqual(normalizeDoctorKey('dr jena'), 'jena');
+  assert.strictEqual(normalizeDoctorKey('  DR.  Mohapatra '), 'mohapatra');
+
+  const booked = new Set(['2026-12-01 10:00', '2026-12-01 16:00']);
+  assert.deepStrictEqual(availableSlotLabels('Tomorrow', booked, SLOT_NOW), ['11:30 AM', '05:30 PM']);
+  assert.deepStrictEqual(availableSlotLabels('Tuesday', booked, SLOT_NOW), ['11:30 AM', '05:30 PM']);
+  assert.deepStrictEqual(availableSlotLabels('Sunday', booked, SLOT_NOW), null);
+  // Today after 13:30 IST: only the evening slots are still in the future.
+  assert.deepStrictEqual(availableSlotLabels('Today', new Set(), SLOT_NOW), ['04:00 PM', '05:30 PM']);
+  // No day: each time is checked at its next occurrence, so booking "10:00 AM" hides it.
+  assert.deepStrictEqual(availableSlotLabels(undefined, new Set(['2026-12-01 10:00']), SLOT_NOW), ['11:30 AM', '04:00 PM', '05:30 PM']);
+  assert.strictEqual(slotKeyForStoredRow('Tomorrow 10:00 AM', SLOT_NOW), '2026-12-01 10:00');
+  assert.strictEqual(slotKeyForStoredRow('something odd', SLOT_NOW), 'legacy:something odd');
+});
+
+test('Confirmation classifier: affirmations in every supported script confirm', () => {
+  for (const yes of ['yes', 'Yes, confirm', 'yes please', 'ok', 'okay thanks', 'sure', 'haan kar do', 'thik hai', 'हाँ', 'हाँ, कर दीजिए', 'ठीक है', 'ହଁ', 'ହଁ ଆଜ୍ଞା', 'ଠିକ୍ ଅଛି', 'হ্যাঁ', 'হ্যাঁ, করুন', 'ঠিক আছে', 'হ্যাঁ নাম ঠিক আছে']) {
+    assert.strictEqual(evaluateUserConfirmation(yes), true, `should confirm: ${yes}`);
+  }
+});
+
+test('Confirmation classifier: negations, hedges, questions and extra requests never confirm', () => {
+  for (const no of [
+    'no, do not confirm that',
+    'I am not sure, ok maybe not',
+    "don't proceed",
+    'ok what are the fees?',
+    'ok what are the fees',
+    'yes I have insurance',
+    'yes, tell me the doctor timings',
+    'हाँ, अभी नहीं',
+    'हाँ लेकिन नहीं',
+    'नहीं',
+    'हाँ पर कैंसिल करो',
+    'ହଁ କିନ୍ତୁ ନାହିଁ',
+    'ହଁ ପରେ',
+    'হ্যাঁ কিন্তু না',
+    'haan nahi',
+    'yes but later',
+    'ok cancel it',
+    '',
+    'sure? what time',
+  ]) {
+    assert.strictEqual(evaluateUserConfirmation(no), false, `must not confirm: ${no}`);
+  }
+  assert.strictEqual(evaluateUserConfirmation('yes '.repeat(30)), false, 'very long utterances are not bare confirmations');
 });
 
 test('Red-Team & Prompt Injection: Untrusted instructions do not bypass system rules or fake confirmed actions', () => {
@@ -796,7 +900,8 @@ test('Audit P0/P1 Unit Guards: Self-harm Tele-MANAS, negated/informational safet
 
   assert.strictEqual(isValidClinicSlot('Tomorrow 3:17 AM').valid, false);
   assert.strictEqual(isValidClinicSlot('Sunday 10:00 AM').valid, false);
-  assert.strictEqual(isValidClinicSlot('Tomorrow 10:30 AM').valid, true);
+  assert.strictEqual(isValidClinicSlot('Monday 10:00 AM').valid, true);
+  assert.strictEqual(isValidClinicSlot('Monday 10:30 AM').valid, false);
 
   // 6. SSRF bypasses & AES-256-GCM secret roundtrip
   assert.strictEqual(validateOutboundWebhookUrl('https://192.0.0.192/meta', false).valid, false);
@@ -844,3 +949,58 @@ test('Audit P0/P1 Unit Guards: Self-harm Tele-MANAS, negated/informational safet
 
 
 
+
+test('SSRF guard: blocks every private, mapped, translated and reserved address form; allows public addresses', () => {
+  const blocked = [
+    '127.0.0.1', '10.0.0.5', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '192.0.0.192', '0.0.0.0', '224.0.0.1',
+    '::1', '::', 'fd00::1', 'fc00::1', 'fe80::1', 'fec0::1', 'ff02::1',
+    '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:a9fe:a9fe', '::ffff:10.1.2.3',
+    '64:ff9b::7f00:1', '64:ff9b::a9fe:a9fe', '64:ff9b::10.0.0.1', '64:ff9b:1::1',
+    '2002:7f00:1::', '2002:a9fe:a9fe::1', '2002:c0a8:0101::',
+    '::127.0.0.1', '::7f00:1', '2001:0:4136:e378:8000:63bf:3fff:fdd2', '2001:db8::1', '100::1',
+  ];
+  for (const ip of blocked) assert.strictEqual(isBlockedIpAddress(ip), true, `must block ${ip}`);
+  for (const ip of ['8.8.8.8', '1.1.1.1', '93.184.216.34', '2606:4700:4700::1111', '2001:4860:4860::8888', '64:ff9b::808:808', '2002:808:808::1']) {
+    assert.strictEqual(isBlockedIpAddress(ip), false, `must allow ${ip}`);
+  }
+});
+
+test('Webhook URL validation resolves literal IPv6 forms through the same blocklist', async () => {
+  for (const url of ['https://[64:ff9b::a9fe:a9fe]/', 'https://[2002:7f00:1::]/', 'https://[::7f00:1]/', 'https://[::ffff:7f00:1]/', 'https://[fd00::1]/']) {
+    const result = await resolveAndValidateOutboundWebhookUrl(url, false);
+    assert.strictEqual(result.valid, false, `must reject ${url}`);
+  }
+  const ok = await resolveAndValidateOutboundWebhookUrl('https://[2606:4700:4700::1111]/hook', false);
+  assert.strictEqual(ok.valid, true);
+  assert.deepStrictEqual(ok.pinnedAddresses, [{ address: '2606:4700:4700::1111', family: 6 }]);
+});
+
+test('KPIs come from server-recorded events only; forged browser-reported log fields cannot move them', () => {
+  const turn = (sessionId: string, latencyMs: number, extra: Partial<TurnEventRecord> = {}): TurnEventRecord => ({
+    tenantId: 'kalinga_clinic', sessionId, latencyMs, statusCode: 200, isDemo: false, isEmergency: false, toolName: null, toolSuccess: null, ...extra,
+  });
+  const turnEvents: TurnEventRecord[] = [
+    turn('s1', 900), turn('s1', 1100, { toolName: 'book_appointment', toolSuccess: 1 }),
+    turn('s2', 700), turn('s3', 5000, { statusCode: 503 }), turn('s3', 1300),
+    turn('demo', 5, { isDemo: true }),
+  ];
+  const handoffs = [{ id: 'h1', tenantId: 'kalinga_clinic', tenantName: 'x', sessionId: 's2', reason: 'r', priority: 'critical', summary: '', department: '', phone: '', status: 'open', createdAt: 1, updatedAt: 1 }] as any;
+  const appointments = [{ id: 'A1', tenantId: 'kalinga_clinic', sessionId: 's1', doctor: 'Dr. Jena', slot: 'Monday 10:00 AM', patientName: 'R', status: 'confirmed', actionId: 'a', createdAt: 1, expiresAt: null }] as any;
+
+  const kpis = computeServerOperationalMetrics({ turnEvents, handoffs, appointments, integrations: [] });
+  assert.strictEqual(kpis.totalSessions, 3, 'demo sessions are excluded');
+  assert.strictEqual(kpis.handoffRatePct, 33);
+  assert.strictEqual(kpis.containmentRatePct, 67);
+  assert.strictEqual(kpis.bookingCompletionRatePct, 100, 's1 attempted and completed a booking');
+  assert.strictEqual(kpis.safetyEscalationsCount, 1);
+  assert.strictEqual(kpis.p95LatencyMs <= 1300, true, '5xx turns are not counted as latency samples');
+
+  // The same server facts produce the same KPIs no matter what a forged call log claims.
+  const forgedLogs = [{ id: 'fake', tenantId: 'kalinga_clinic', metrics: { taskCompleted: true, handedOffToHuman: false, averageLatencyMs: 1, p95LatencyMs: 1 }, turns: [] }] as any;
+  const again = computeServerOperationalMetrics({ turnEvents, handoffs, appointments, integrations: [], ...({ logs: forgedLogs } as object) } as any);
+  assert.deepStrictEqual(again, kpis);
+
+  const empty = computeServerOperationalMetrics({ turnEvents: [], handoffs: [], appointments: [], integrations: [] });
+  assert.strictEqual(empty.totalSessions, 0);
+  assert.strictEqual(empty.containmentRatePct, 0);
+});

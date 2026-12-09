@@ -88,9 +88,9 @@ export function extractEntitiesFromInput(text: string, currentMemory: Record<str
     const raw = explicitSlotMatch[1].toUpperCase().replace(/\s+/g, ' ');
     updated.timeSlot = raw === '4:00 PM' ? '04:00 PM' : raw === '5:30 PM' ? '05:30 PM' : raw;
   } else if (/\b(?:morning|subah|sakale)\b/i.test(lower) || /ସକାଳ/.test(text) || /सुबह/.test(text)) {
-    updated.timeSlot = 'Morning (10:30 AM)';
+    updated.timeSlot = '10:00 AM';
   } else if (/\b(?:evening|shaam|sandhya)\b/i.test(lower) || /ସନ୍ଧ୍ୟା/.test(text) || /शाम/.test(text)) {
-    updated.timeSlot = 'Evening (05:30 PM)';
+    updated.timeSlot = '05:30 PM';
   }
 
   // Patient / Caller Name
@@ -208,8 +208,6 @@ export function processTurn(input: ProcessTurnInput): ProcessTurnOutput {
       const resolvedSlot = updatedMemory.timeSlot
         ? updatedMemory.day
           ? `${updatedMemory.day} ${updatedMemory.timeSlot}`
-          : /^(Morning|Evening)/.test(updatedMemory.timeSlot)
-          ? `Tomorrow ${updatedMemory.timeSlot}`
           : updatedMemory.timeSlot
         : updatedMemory.day;
       toolParams = {
@@ -227,7 +225,9 @@ export function processTurn(input: ProcessTurnInput): ProcessTurnOutput {
     ) {
       detectedIntent = 'check_slots';
       toolToInvoke = 'check_slot_availability';
-      toolParams = { doctor: updatedMemory.doctor };
+      toolParams = updatedMemory.day
+        ? { doctor: updatedMemory.doctor, day: updatedMemory.day }
+        : { doctor: updatedMemory.doctor };
       fillerUsed = getNaturalFiller(tenant, activeLang);
     }
   }

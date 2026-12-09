@@ -21,6 +21,10 @@ const KNOWN_SHIPMENTS: Record<string, { status: string; courier: string; eta: st
 export interface ToolExecutionOptions {
   availableSlots?: string[];
   bookingRef?: string;
+  /** Day the caller asked about (Today, Tomorrow, weekday, or an ISO date); omitted = next occurrence. */
+  day?: string;
+  /** True when the requested day is not bookable (for example a Sunday). */
+  dayClosed?: boolean;
 }
 
 export function executeTenantTool(
@@ -114,15 +118,30 @@ export function executeTenantTool(
 
     case 'check_slot_availability': {
       const doctor = parameters.doctor?.trim();
-      const slots = options?.availableSlots ?? ['10:00 AM', '11:30 AM', '04:00 PM', '05:30 PM'];
+      const slots = options?.availableSlots ?? [...DEFAULT_CLINIC_SLOTS];
       const targetDoc = doctor || 'General OPD';
+      const dayWord = options?.day && !/^\d{4}-\d{2}-\d{2}$/.test(options.day) ? options.day.trim() : '';
+
+      if (options?.dayClosed) {
+        const closedMsg = lang === 'or'
+          ? 'ସାଧାରଣ OPD ରବିବାର ବନ୍ଦ ଥାଏ। ଦୟାକରି ସୋମବାରରୁ ଶନିବାର ମଧ୍ୟରେ ଏକ ଦିନ ବାଛନ୍ତୁ।'
+          : lang === 'hi'
+          ? 'सामान्य OPD रविवार को बंद रहता है। कृपया सोमवार से शनिवार के बीच कोई दिन चुनें।'
+          : 'Routine outpatient OPD is closed on Sundays. Please pick Monday through Saturday.';
+        return {
+          success: true,
+          toolName,
+          outputMessage: closedMsg,
+          data: { doctor: targetDoc, availableSlots: [], dayClosed: true },
+        };
+      }
 
       if (slots.length === 0) {
         const emptyMsg = lang === 'or'
-          ? `${targetDoc}ଙ୍କ ପାଇଁ ଆଜି ଆଉ କୌଣସି ଖାଲି ସ୍ଲଟ ନାହିଁ। ଦୟାକରି ଆସନ୍ତାକାଲି ପାଇଁ ଚେଷ୍ଟା କରନ୍ତୁ।`
+          ? `${targetDoc}ଙ୍କ ପାଇଁ ସେହି ଦିନ ଆଉ କୌଣସି ଖାଲି ସ୍ଲଟ ନାହିଁ। ଦୟାକରି ଅନ୍ୟ ଦିନ ପାଇଁ ଚେଷ୍ଟା କରନ୍ତୁ।`
           : lang === 'hi'
-          ? `${targetDoc} के लिए आज कोई स्लॉट खाली नहीं है। कृपया अगले दिन का समय जांचें।`
-          : `${targetDoc} has no remaining open slots today. Please ask for tomorrow or another doctor.`;
+          ? `${targetDoc} के लिए उस दिन कोई स्लॉट खाली नहीं है। कृपया अगले दिन का समय जांचें।`
+          : `${targetDoc} has no open slots${dayWord ? ` on ${dayWord}` : ' right now'}. Please ask for another day or another doctor.`;
 
         return {
           success: true,
@@ -133,10 +152,10 @@ export function executeTenantTool(
       }
 
       const msg = lang === 'or'
-        ? `${targetDoc}ଙ୍କ ପାଇଁ ଆଜି ଉପଲବ୍ଧ ସ୍ଲଟ: ${slots.join(', ')}।`
+        ? `${targetDoc}ଙ୍କ ପାଇଁ ଉପଲବ୍ଧ ସ୍ଲଟ: ${slots.join(', ')}।`
         : lang === 'hi'
-        ? `${targetDoc} के लिए आज के उपलब्ध स्लॉट: ${slots.join(', ')}।`
-        : `${targetDoc} has available slots at: ${slots.join(', ')}.`;
+        ? `${targetDoc} के लिए उपलब्ध स्लॉट: ${slots.join(', ')}।`
+        : `${targetDoc} has available slots${dayWord ? ` on ${dayWord}` : ''} at: ${slots.join(', ')}.`;
 
       return {
         success: true,

@@ -1,11 +1,7 @@
 import crypto from 'node:crypto';
+import { CLINIC_SLOT_TIMES, resolveClinicSlot } from './slotTime.ts';
 
-export const DEFAULT_CLINIC_SLOTS: readonly string[] = [
-  '10:00 AM',
-  '11:30 AM',
-  '04:00 PM',
-  '05:30 PM',
-];
+export const DEFAULT_CLINIC_SLOTS: readonly string[] = CLINIC_SLOT_TIMES.map(t => t.label);
 
 export const RETENTION_POLICY_DAYS = {
   defaultTranscriptDays: 30,
@@ -76,6 +72,8 @@ export function canonicalizeToolParams(
 }
 
 export interface ProductionSecurityCheckInput {
+  webhookEncryptionKey?: string;
+  allowLocalWebhooks?: boolean;
   isDev: boolean;
   sessionSecret: string;
   adminPasscode: string;
@@ -121,6 +119,24 @@ export function verifyProductionSecurityConfig(
     );
   }
 
+  if (!input.webhookEncryptionKey || input.webhookEncryptionKey.length < 32) {
+    errors.push(
+      'PRODUCTION STARTUP BLOCKED: WEBHOOK_ENCRYPTION_KEY must be set (32+ characters) so tenant webhook secrets are encrypted with a key that is independent of SESSION_SECRET. On the first boot keep SESSION_SECRET unchanged: it is used once to migrate existing secrets.'
+    );
+  }
+
+  if (input.allowLocalWebhooks) {
+    warnings.push(
+      'SECURITY WARNING: ALLOW_LOCAL_WEBHOOKS is enabled in production. Tenant admins can point webhooks at private or loopback addresses (SSRF). Disable it unless you are testing.'
+    );
+  }
+  if (input.adminPasscode && input.adminPasscode.length < 16) {
+    warnings.push('SECURITY WARNING: ADMIN_PASSCODE is shorter than 16 characters. Prefer named admin accounts (Google sign-in or password) over a shared passcode.');
+  }
+  if (input.bootstrapToken && input.bootstrapToken.length < 16) {
+    warnings.push('SECURITY WARNING: ADMIN_BOOTSTRAP_TOKEN is shorter than 16 characters.');
+  }
+
   return {
     ok: errors.length === 0,
     errors,
@@ -128,85 +144,99 @@ export function verifyProductionSecurityConfig(
   };
 }
 
-export function computeAvailableSlots(
-  bookedSlots: string[],
-  candidateSlots: readonly string[] = DEFAULT_CLINIC_SLOTS
-): string[] {
-  const normalizedBooked = new Set(
-    bookedSlots.map(s => s.replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean)
-  );
-  return candidateSlots.filter(
-    slot => !normalizedBooked.has(slot.replace(/\s+/g, ' ').trim().toLowerCase())
-  );
-}
-
-export function isSlotAlreadyBooked(requestedSlot: string, bookedSlots: string[]): boolean {
-  const normalized = requestedSlot.replace(/\s+/g, ' ').trim().toLowerCase();
-  if (!normalized) return false;
-  return bookedSlots.some(s => s.replace(/\s+/g, ' ').trim().toLowerCase() === normalized);
-}
-
-const VALID_CLINIC_SLOT_TIME_RE = /(?:^|\b)(10:00\s*am|10:30\s*am|11:30\s*am|0?4:00\s*pm|0?5:30\s*pm)(?:\b|$)/i;
-const VALID_CLINIC_DAY_PREFIX_RE = /^(?:today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday)\s+/i;
-
 /**
- * Validates that a requested clinic appointment slot maps to an actual OPD slot
- * (Monday-Saturday; excludes arbitrary off-hours like 3:17 AM or Sunday OPD).
+ * Validates a requested slot against the offered OPD times and the real calendar
+ * (Monday-Saturday, not in the past, no stray words). See `resolveClinicSlot`.
  */
-export function isValidClinicSlot(slot: string): { valid: boolean; reason?: string } {
-  const clean = (slot || '').replace(/\s+/g, ' ').trim();
-  if (!clean) {
-    return { valid: false, reason: 'Appointment slot is empty.' };
-  }
-  if (/\bsunday\b/i.test(clean)) {
-    return {
-      valid: false,
-      reason: 'Routine outpatient OPD is closed on Sundays. Please pick Monday through Saturday.',
-    };
-  }
-  const timeMatch = VALID_CLINIC_SLOT_TIME_RE.exec(clean);
-  if (!timeMatch) {
-    return {
-      valid: false,
-      reason: `Slot "${clean}" is outside configured OPD slots (${DEFAULT_CLINIC_SLOTS.join(', ')}).`,
-    };
-  }
-
-  // Ensure any remaining non-time prefix only uses valid days or "Morning"/"Evening"
-  const withoutTime = clean
-    .replace(timeMatch[0], '')
-    .replace(/\b(?:morning|evening|at|on|for)\b/gi, '')
-    .replace(/[()]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  if (withoutTime && !VALID_CLINIC_DAY_PREFIX_RE.test(withoutTime + ' ')) {
-    return {
-      valid: false,
-      reason: `Unrecognized slot day "${withoutTime}". Choose Today, Tomorrow, or Monday-Saturday.`,
-    };
-  }
-
-  return { valid: true };
+export function isValidClinicSlot(slot: string, nowMs: number = Date.now()): { valid: boolean; reason?: string } {
+  const resolved = resolveClinicSlot(slot, nowMs);
+  return resolved.valid ? { valid: true } : { valid: false, reason: resolved.reason };
 }
 
-const CONFIRM_NEGATION_RE =
-  /\b(?:no|not|don'?t|do\s+not|never|cancel|cancelled|stop|wait|maybe|hold\s+on|nahi|nahin|mat|ruk)\b/i;
-const CONFIRM_INDIC_NEGATION_RE = /(?:ନାହିଁ|ରୋକ|ବାତିଲ|ନहीं|मत|रुक|रद्द|না|থামুন|বাতিল)/;
-const CONFIRM_AFFIRM_RE =
-  /\b(?:yes|confirm|confirmed|proceed|ok|okay|sure|yep|yeah|thik|haan|ha|bilkul|go\s+ahead)\b/i;
-const CONFIRM_INDIC_AFFIRM_RE =
-  /(?:ହଁ|ନିଶ୍ଚୟ|କରନ୍ତୁ|ହଁ\s*ଆଜ୍ଞା|हाँ|बिल्कुल|कर\s*दीजिए|पक्का|হ্যাঁ|নিশ্চয়|করুন)/;
+// ---------------------------------------------------------------------------
+// Confirmation classifier
+// ---------------------------------------------------------------------------
+// Boundary-aware for every script (a plain `\b` does not work for Devanagari, Odia or Bengali),
+// so short words such as Bengali "না" (no) never match inside longer words such as "নাম" (name).
+
+const WORD_START = '(?<![\\p{L}\\p{M}\\p{N}_])';
+const WORD_END = '(?![\\p{L}\\p{M}\\p{N}_])';
+
+function phraseRegex(phrases: readonly string[], flags = 'giu'): RegExp {
+  const sorted = [...phrases].sort((a, b) => b.length - a.length).map(p => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'));
+  return new RegExp(`${WORD_START}(?:${sorted.join('|')})${WORD_END}`, flags);
+}
+
+const NEGATION_PHRASES = [
+  // English / Hinglish
+  'no', 'nope', 'not', 'dont', "don't", 'do not', 'never', 'cancel', 'cancelled', 'canceled', 'stop', 'wait', 'maybe',
+  'hold on', 'later', 'not now', 'nahi', 'nahin', 'nai', 'mat', 'ruk', 'ruko', 'rehne do', 'abhi nahi',
+  // Hindi
+  'नहीं', 'नही', 'मत', 'रुक', 'रुको', 'रद्द', 'कैंसिल', 'बाद में', 'रहने दो',
+  // Odia
+  'ନା', 'ନାହିଁ', 'ନୁହେଁ', 'ରୋକ', 'ବାତିଲ', 'ପରେ',
+  // Bengali
+  'না', 'নয়', 'থামুন', 'থামো', 'বাতিল', 'পরে',
+] as const;
+
+const AFFIRMATION_PHRASES = [
+  // English / Hinglish
+  'yes', 'yeah', 'yep', 'yup', 'ok', 'okay', 'sure', 'confirm', 'confirmed', 'proceed', 'go ahead', 'done', 'correct', 'right',
+  'haan', 'haa', 'han', 'ha', 'ji haan', 'ji', 'thik hai', 'theek hai', 'thik', 'theek', 'bilkul', 'pakka', 'kar do', 'kardo', 'karo',
+  // Hindi
+  'हाँ', 'हां', 'जी हाँ', 'जी हां', 'जी', 'ठीक है', 'ठीक', 'बिल्कुल', 'पक्का', 'कर दो', 'कर दीजिए', 'करो',
+  // Odia
+  'ହଁ', 'ହଁ ଆଜ୍ଞା', 'ଆଜ୍ଞା', 'ଠିକ୍ ଅଛି', 'ଠିକ ଅଛି', 'ନିଶ୍ଚୟ', 'କରନ୍ତୁ', 'କରିଦିଅ',
+  // Bengali
+  'হ্যাঁ', 'হ্যা', 'ঠিক আছে', 'নিশ্চয়', 'করুন', 'করে দিন',
+] as const;
+
+// Words that may accompany a confirmation without adding a new request.
+const FILLER_PHRASES = [
+  'please', 'pls', 'plz', 'kindly', 'thanks', 'thank you', 'thankyou', 'sir', 'madam', 'maam', 'the', 'it', 'that', 'this', 'booking',
+  'book', 'appointment', 'slot', 'then', 'so', 'now', 'dhanyavaad', 'shukriya', 'कृपया', 'धन्यवाद', 'ଦୟାକରି', 'ଧନ୍ୟବାଦ', 'দয়া করে', 'ধন্যবাদ',
+] as const;
+
+const QUESTION_WORDS = [
+  'what', 'when', 'where', 'which', 'who', 'whom', 'why', 'how', 'kya', 'kab', 'kitna', 'kitne', 'kaise', 'kyun', 'kahan', 'kaun',
+  'क्या', 'कब', 'कितना', 'कैसे', 'क्यों', 'कहाँ', 'कौन', 'କଣ', 'କେବେ', 'କେତେ', 'କିପରି', 'କାହିଁକି', 'କେଉଁଠି', 'কী', 'কখন', 'কত', 'কেন', 'কোথায়', 'কে',
+] as const;
+
+const NEGATION_RE = phraseRegex(NEGATION_PHRASES);
+const AFFIRMATION_RE = phraseRegex(AFFIRMATION_PHRASES);
+const FILLER_RE = phraseRegex(FILLER_PHRASES);
+const QUESTION_WORD_RE = phraseRegex(QUESTION_WORDS);
+
+/** Longest utterance (characters) still treated as a bare confirmation. */
+const MAX_CONFIRMATION_CHARS = 60;
+/** Words allowed to remain after removing affirmations and fillers. */
+const MAX_LEFTOVER_WORDS = 2;
 
 /**
  * Deterministic confirmation classifier derived strictly from the caller's latest message.
- * Negations/hedges ("Yes, do not confirm", "maybe", "cancel") always return false.
+ *
+ * A confirmation must (1) contain an affirmation, (2) contain no negation or hedge in any
+ * supported script, (3) not be a question, and (4) be essentially only an affirmation: after
+ * removing affirmations and polite fillers at most two words may remain. So "yes", "haan kar do",
+ * "हाँ", "ହଁ" confirm, while "ok what are the fees?", "yes I have insurance", "हाँ, अभी नहीं" do not.
  */
 export function evaluateUserConfirmation(userText: string): boolean {
-  const clean = (userText || '').trim();
-  if (!clean) return false;
-  if (CONFIRM_NEGATION_RE.test(clean) || CONFIRM_INDIC_NEGATION_RE.test(clean)) {
-    return false;
-  }
-  return CONFIRM_AFFIRM_RE.test(clean) || CONFIRM_INDIC_AFFIRM_RE.test(clean);
+  const clean = (userText || '').normalize('NFC').trim();
+  if (!clean || clean.length > MAX_CONFIRMATION_CHARS) return false;
+  if (/[?？؟]/.test(clean)) return false;
+
+  NEGATION_RE.lastIndex = 0;
+  if (NEGATION_RE.test(clean)) return false;
+  QUESTION_WORD_RE.lastIndex = 0;
+  if (QUESTION_WORD_RE.test(clean)) return false;
+  AFFIRMATION_RE.lastIndex = 0;
+  if (!AFFIRMATION_RE.test(clean)) return false;
+
+  const leftover = clean
+    .replace(AFFIRMATION_RE, ' ')
+    .replace(FILLER_RE, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  return leftover.length <= MAX_LEFTOVER_WORDS;
 }

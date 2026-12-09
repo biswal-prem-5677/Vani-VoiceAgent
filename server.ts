@@ -38,11 +38,15 @@ import {
 import {
   canonicalizeToolParams,
   verifyProductionSecurityConfig,
-  computeAvailableSlots,
-  isSlotAlreadyBooked,
   evaluateUserConfirmation,
   RETENTION_POLICY_DAYS,
 } from './src/utils/actionConfirmation.ts';
+import {
+  availableSlotLabels,
+  normalizeDoctorKey,
+  resolveClinicSlot,
+  slotKeyForStoredRow,
+} from './src/utils/slotTime.ts';
 import {
   TurnRequestSchema,
   ConsentRequestSchema,
@@ -67,9 +71,9 @@ import {
   dispatchWebhookWithRetry,
   buildCalendarIcs,
   encryptSecretAtRest,
-  decryptSecretAtRest,
+  decryptSecretAtRestWithKeys,
 } from './src/utils/externalIntegration.ts';
-import { computeOperationalMetrics } from './src/utils/operationalMetrics.ts';
+import { computeServerOperationalMetrics, type TurnEventRecord } from './src/utils/operationalMetrics.ts';
 import { logHttpCompletion, logStructuredEvent } from './src/utils/logger.ts';
 import type {
   TenantConfig,
@@ -96,7 +100,9 @@ const ALLOW_DEMO_MODE = process.env.ALLOW_DEMO_MODE === 'true';
 const ALLOW_DEMO_WEBHOOKS = process.env.ALLOW_DEMO_WEBHOOKS === 'true';
 const WEBHOOK_SIGNING_SECRET = process.env.WEBHOOK_SIGNING_SECRET?.trim() || '';
 const WEBHOOK_ENCRYPTION_KEY = process.env.WEBHOOK_ENCRYPTION_KEY?.trim() || '';
-const DEFAULT_FRAME_ANCESTORS = "'self' https://aistudio.google.com https://*.google.com";
+// Production embeds are opt-in: set CSP_FRAME_ANCESTORS to the exact origins allowed to frame the widget.
+// The AI Studio preview origins are only allowed by default in local development.
+const DEFAULT_FRAME_ANCESTORS = isDev ? "'self' https://aistudio.google.com https://*.google.com" : "'self'";
 function sanitizeFrameAncestors(raw: string | undefined): string {
   const trimmed = raw?.trim().replace(/^"(.*)"$/, '$1').trim();
   if (!trimmed) return DEFAULT_FRAME_ANCESTORS;
@@ -322,6 +328,26 @@ db.exec(`
     value TEXT NOT NULL
   );
 
+  -- Server-recorded facts about each /api/turn call. Holds no transcript text, only outcome and timing,
+  -- so dashboards never depend on numbers reported by the browser.
+  CREATE TABLE IF NOT EXISTS turn_events (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    status_code INTEGER NOT NULL,
+    is_demo INTEGER NOT NULL DEFAULT 0,
+    is_emergency INTEGER NOT NULL DEFAULT 0,
+    tool_name TEXT,
+    tool_success INTEGER,
+    language TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_turn_events_tenant ON turn_events(tenant_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_turn_events_session ON turn_events(session_id);
+  CREATE INDEX IF NOT EXISTS idx_turn_events_expires ON turn_events(expires_at);
+
   CREATE TABLE IF NOT EXISTS integration_deliveries (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
@@ -357,6 +383,8 @@ ensureColumn('support_tickets', 'expires_at', 'INTEGER');
 ensureColumn('handoff_tickets', 'expires_at', 'INTEGER');
 ensureColumn('handoff_tickets', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('appointments', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('appointments', 'slot_key', 'TEXT');
+ensureColumn('appointments', 'doctor_key', 'TEXT');
 ensureColumn('pending_actions', 'created_request_id', 'TEXT');
 ensureColumn('pending_actions', 'expires_at', 'INTEGER');
 ensureColumn('users', 'revoked', 'INTEGER NOT NULL DEFAULT 0');
@@ -387,12 +415,74 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_pending_actions_idem ON pending_actions(session_id, tenant_id, idempotency_key);
   CREATE INDEX IF NOT EXISTS idx_pending_actions_expires_at ON pending_actions(expires_at);
   CREATE INDEX IF NOT EXISTS idx_appointments_tenant_doc ON appointments(tenant_id, doctor, status);
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_appointments_unique_active_slot ON appointments(tenant_id, LOWER(doctor), LOWER(slot)) WHERE status = 'confirmed';
   CREATE INDEX IF NOT EXISTS idx_appointments_session_id ON appointments(session_id);
   CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
   CREATE INDEX IF NOT EXISTS idx_integrations_tenant_id ON integration_deliveries(tenant_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_integrations_session_id ON integration_deliveries(session_id);
 `);
+
+/**
+ * Appointment slot identity migration.
+ * Older rows stored only free text ("Tomorrow 10:00 AM"), which is not comparable. Give every row a
+ * canonical `slot_key` (IST `YYYY-MM-DD HH:mm`) and `doctor_key`, then enforce uniqueness on those.
+ * Rows that would collide are kept (never deleted) but tagged `#dup:<id>` so startup cannot fail.
+ */
+function migrateAppointmentSlotIdentity(): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const rows = db
+      .prepare('SELECT id, doctor, slot, created_at FROM appointments WHERE slot_key IS NULL OR doctor_key IS NULL')
+      .all() as { id: string; doctor: string; slot: string; created_at: number }[];
+    const update = db.prepare('UPDATE appointments SET slot_key = ?, doctor_key = ? WHERE id = ?');
+    for (const row of rows) {
+      update.run(slotKeyForStoredRow(row.slot, row.created_at), normalizeDoctorKey(row.doctor), row.id);
+    }
+
+    const groups = db
+      .prepare(
+        "SELECT tenant_id, doctor_key, slot_key, is_demo FROM appointments WHERE status = 'confirmed' GROUP BY tenant_id, doctor_key, slot_key, is_demo HAVING COUNT(*) > 1"
+      )
+      .all() as { tenant_id: string; doctor_key: string; slot_key: string; is_demo: number }[];
+    for (const g of groups) {
+      const members = db
+        .prepare(
+          "SELECT id FROM appointments WHERE tenant_id = ? AND doctor_key = ? AND slot_key = ? AND is_demo = ? AND status = 'confirmed' ORDER BY created_at ASC, id ASC"
+        )
+        .all(g.tenant_id, g.doctor_key, g.slot_key, g.is_demo) as { id: string }[];
+      for (const extra of members.slice(1)) {
+        db.prepare('UPDATE appointments SET slot_key = ? WHERE id = ?').run(`${g.slot_key}#dup:${extra.id}`, extra.id);
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            event: 'appointment_duplicate_slot_detected',
+            appointmentId: extra.id,
+            tenantId: g.tenant_id,
+            slotKey: g.slot_key,
+            note: 'Pre-existing double booking kept; review manually.',
+          })
+        );
+      }
+    }
+
+    db.exec('DROP INDEX IF EXISTS idx_appointments_unique_active_slot');
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_appointments_unique_slot_key ON appointments(tenant_id, doctor_key, slot_key) WHERE status = 'confirmed' AND is_demo = 0"
+    );
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_appointments_unique_slot_key_demo ON appointments(tenant_id, doctor_key, slot_key) WHERE status = 'confirmed' AND is_demo = 1"
+    );
+    db.exec('CREATE INDEX IF NOT EXISTS idx_appointments_slot_key ON appointments(tenant_id, slot_key)');
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // already rolled back
+    }
+    throw err;
+  }
+}
+migrateAppointmentSlotIdentity();
 
 function hasSuperAdminAccount(): boolean {
   const row = db
@@ -419,6 +509,8 @@ const startupSecurity = verifyProductionSecurityConfig({
   adminPasscode: ADMIN_PASSCODE,
   bootstrapToken: ADMIN_BOOTSTRAP_TOKEN,
   hasExistingSuperAdmin: isBootstrapCompleted(),
+  webhookEncryptionKey: WEBHOOK_ENCRYPTION_KEY,
+  allowLocalWebhooks: ALLOW_LOCAL_WEBHOOKS,
 });
 
 if (!startupSecurity.ok) {
@@ -432,22 +524,31 @@ for (const warnMsg of startupSecurity.warnings) {
 }
 
 const SESSION_SECRET = RAW_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+/** Key used to encrypt webhook secrets. Production requires a dedicated key; dev falls back to SESSION_SECRET. */
 function getWebhookEncryptionSecret(): string {
   return WEBHOOK_ENCRYPTION_KEY || SESSION_SECRET;
 }
+/** Keys tried when decrypting: dedicated key first, then SESSION_SECRET (how older rows were encrypted). */
+function getWebhookDecryptionKeys(): string[] {
+  return [WEBHOOK_ENCRYPTION_KEY, SESSION_SECRET].filter(Boolean);
+}
+/** Tenants whose stored webhook secret could not be decrypted; deliveries for them fail loudly. */
+const undecryptableWebhookTenants = new Set<string>();
 
-// Seed default tenants if empty
+// Demo data (four sample tenants and two sample call logs) is seeded only on request, never silently in production.
+// Local development seeds by default; set SEED_DEMO=true to seed a production demo deployment, SEED_DEMO=false to opt out locally.
+const SEED_DEMO_DATA = process.env.SEED_DEMO === 'true' || (isDev && process.env.SEED_DEMO !== 'false');
+
 const tenantCountRow = db.prepare('SELECT COUNT(*) as cnt FROM tenants').get() as { cnt: number };
-if (tenantCountRow.cnt === 0) {
+if (SEED_DEMO_DATA && tenantCountRow.cnt === 0) {
   const insertTenant = db.prepare('INSERT INTO tenants (id, data, updated_at) VALUES (?, ?, ?)');
   for (const t of INITIAL_TENANTS) {
     insertTenant.run(t.id, JSON.stringify(t), Date.now());
   }
 }
 
-// Seed sample call logs if empty
 const logCountRow = db.prepare('SELECT COUNT(*) as cnt FROM call_logs').get() as { cnt: number };
-if (logCountRow.cnt === 0) {
+if (SEED_DEMO_DATA && logCountRow.cnt === 0) {
   const insertLog = db.prepare(
     'INSERT INTO call_logs (id, tenant_id, session_id, expires_at, data, created_at) VALUES (?, ?, ?, ?, ?, ?)'
   );
@@ -455,6 +556,49 @@ if (logCountRow.cnt === 0) {
     insertLog.run(l.id, l.tenantId, 'sample_seed', null, JSON.stringify(l), Date.now());
   }
 }
+
+/**
+ * One-time (idempotent) migration of webhook signing secrets:
+ *  - plaintext values from older versions are encrypted;
+ *  - values encrypted with SESSION_SECRET are re-encrypted with the dedicated WEBHOOK_ENCRYPTION_KEY.
+ */
+function migrateWebhookSecretsAtRest(): void {
+  const rows = db.prepare('SELECT id, data FROM tenants').all() as { id: string; data: string }[];
+  const update = db.prepare('UPDATE tenants SET data = ?, updated_at = ? WHERE id = ?');
+  let migrated = 0;
+  for (const row of rows) {
+    const parsed = safeJsonParse<TenantConfig | null>(row.data, null);
+    const stored = parsed?.webhookConfig?.signingSecret;
+    if (!parsed || !stored) continue;
+    const opened = decryptSecretAtRestWithKeys(stored, getWebhookDecryptionKeys());
+    if (!opened) {
+      // Fail loudly at startup, not silently on the first delivery.
+      undecryptableWebhookTenants.add(row.id);
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'webhook_secret_decrypt_failed',
+          tenantId: row.id,
+          hint: 'Check WEBHOOK_ENCRYPTION_KEY (and SESSION_SECRET if the secret predates it). Deliveries for this tenant will fail until the secret is re-saved.',
+        })
+      );
+      continue;
+    }
+    const isPlaintext = !stored.startsWith('enc:v1:');
+    const encryptedWithLegacyKey = !isPlaintext && Boolean(WEBHOOK_ENCRYPTION_KEY) && opened.keyIndex > 0;
+    if (!isPlaintext && !encryptedWithLegacyKey) continue;
+    parsed.webhookConfig = {
+      ...parsed.webhookConfig!,
+      signingSecret: encryptSecretAtRest(opened.value, getWebhookEncryptionSecret()),
+    };
+    update.run(JSON.stringify(parsed), Date.now(), row.id);
+    migrated += 1;
+  }
+  if (migrated > 0) {
+    console.log(JSON.stringify({ level: 'info', event: 'webhook_secrets_migrated', count: migrated }));
+  }
+}
+migrateWebhookSecretsAtRest();
 
 // Retention purge worker across transcripts, safety handoffs, support tickets, appointments, and stale pending confirmations
 function purgeExpiredRecords(): number {
@@ -467,6 +611,7 @@ function purgeExpiredRecords(): number {
     total += Number(db.prepare('DELETE FROM support_tickets WHERE expires_at IS NOT NULL AND expires_at <= ?').run(now).changes || 0);
     total += Number(db.prepare('DELETE FROM appointments WHERE expires_at IS NOT NULL AND expires_at <= ?').run(now).changes || 0);
     total += Number(db.prepare('DELETE FROM integration_deliveries WHERE expires_at IS NOT NULL AND expires_at <= ?').run(now).changes || 0);
+    total += Number(db.prepare('DELETE FROM turn_events WHERE expires_at <= ?').run(now).changes || 0);
     total += Number(
       db
         .prepare(
@@ -495,7 +640,14 @@ interface RateBucket {
 }
 
 const rateLimitStores: Map<string, RateBucket>[] = [];
+// Failed sign-ins are tracked per (email, client IP) so one attacker cannot lock a real administrator out,
+// plus a per-email total that only adds a delay (never a refusal) when many IPs are guessing at once.
+const failedLoginByEmailAndIp = new Map<string, RateBucket>();
 const failedLoginByEmail = new Map<string, RateBucket>();
+const LOGIN_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const MAX_LOGIN_FAILURES_PER_EMAIL_AND_IP = 5;
+const DISTRIBUTED_GUESSING_THRESHOLD = 20;
+const DISTRIBUTED_GUESSING_DELAY_MS = 1500;
 
 function parsePositiveEnvInt(raw: string | undefined, fallback: number): number {
   const parsed = raw ? parseInt(raw, 10) : NaN;
@@ -535,9 +687,11 @@ setInterval(() => {
     }
   }
   const loginCutoff = Date.now() - 15 * 60 * 1000;
-  for (const [emailKey, bucket] of failedLoginByEmail.entries()) {
-    if (bucket.windowStart < loginCutoff) {
-      failedLoginByEmail.delete(emailKey);
+  for (const store of [failedLoginByEmail, failedLoginByEmailAndIp]) {
+    for (const [loginKey, bucket] of store.entries()) {
+      if (bucket.windowStart < loginCutoff) {
+        store.delete(loginKey);
+      }
     }
   }
 }, 60 * 1000).unref();
@@ -580,14 +734,7 @@ let primaryModelConsecutiveFailures = 0;
 
 if (GEMINI_API_KEY) {
   try {
-    aiClient = new GoogleGenAI({
-      apiKey: GEMINI_API_KEY,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    aiClient = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
   } catch (err) {
     console.error('Failed to initialize Gemini client on server:', err);
   }
@@ -748,10 +895,24 @@ function deserializeTenantRow(rawData: string): TenantConfig | null {
   const parsed = safeJsonParse<TenantConfig | null>(rawData, null);
   if (!parsed) return null;
   if (parsed.webhookConfig?.signingSecret) {
-    parsed.webhookConfig = {
-      ...parsed.webhookConfig,
-      signingSecret: decryptSecretAtRest(parsed.webhookConfig.signingSecret, getWebhookEncryptionSecret()),
-    };
+    const opened = decryptSecretAtRestWithKeys(parsed.webhookConfig.signingSecret, getWebhookDecryptionKeys());
+    if (opened === null) {
+      if (!undecryptableWebhookTenants.has(parsed.id)) {
+        undecryptableWebhookTenants.add(parsed.id);
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'webhook_secret_decrypt_failed',
+            tenantId: parsed.id,
+            hint: 'Check WEBHOOK_ENCRYPTION_KEY. Deliveries for this tenant will fail until the secret is re-saved.',
+          })
+        );
+      }
+      parsed.webhookConfig = { ...parsed.webhookConfig, signingSecret: '' };
+    } else {
+      undecryptableWebhookTenants.delete(parsed.id);
+      parsed.webhookConfig = { ...parsed.webhookConfig, signingSecret: opened.value };
+    }
   }
   return parsed;
 }
@@ -912,7 +1073,8 @@ async function enqueueAndDispatchWebhook(params: {
     });
   }
 
-  const secret = cfg.signingSecret?.trim() || WEBHOOK_SIGNING_SECRET;
+  const secretUndecryptable = undecryptableWebhookTenants.has(params.tenant.id);
+  const secret = secretUndecryptable ? '' : cfg.signingSecret?.trim() || WEBHOOK_SIGNING_SECRET;
   if (!secret) {
     return insertWebhookDeliveryRecord({
       id,
@@ -923,7 +1085,9 @@ async function enqueueAndDispatchWebhook(params: {
       status: 'failed',
       attemptCount: 0,
       lastStatusCode: null,
-      lastError: 'Webhook signing secret is not configured (set tenant signingSecret or WEBHOOK_SIGNING_SECRET).',
+      lastError: secretUndecryptable
+        ? 'Stored webhook secret cannot be decrypted. Check WEBHOOK_ENCRYPTION_KEY and re-save the tenant webhook secret.'
+        : 'Webhook signing secret is not configured (set tenant signingSecret or WEBHOOK_SIGNING_SECRET).',
       latencyMs: null,
       idempotencyKey: params.idempotencyKey,
       payloadJson,
@@ -991,7 +1155,8 @@ function queueWebhookDeliveryAsync(params: {
     data: params.payload,
   });
 
-  const secret = cfg.signingSecret?.trim() || WEBHOOK_SIGNING_SECRET;
+  const secretUndecryptable = undecryptableWebhookTenants.has(params.tenant.id);
+  const secret = secretUndecryptable ? '' : cfg.signingSecret?.trim() || WEBHOOK_SIGNING_SECRET;
   if (!secret) {
     return insertWebhookDeliveryRecord({
       id,
@@ -1002,7 +1167,9 @@ function queueWebhookDeliveryAsync(params: {
       status: 'failed',
       attemptCount: 0,
       lastStatusCode: null,
-      lastError: 'Webhook signing secret is not configured (set tenant signingSecret or WEBHOOK_SIGNING_SECRET).',
+      lastError: secretUndecryptable
+        ? 'Stored webhook secret cannot be decrypted. Check WEBHOOK_ENCRYPTION_KEY and re-save the tenant webhook secret.'
+        : 'Webhook signing secret is not configured (set tenant signingSecret or WEBHOOK_SIGNING_SECRET).',
       latencyMs: null,
       idempotencyKey: params.idempotencyKey,
       payloadJson,
@@ -1163,21 +1330,39 @@ function createHandoffTicket(params: {
   return ticket;
 }
 
-function getBookedSlotsForDoctor(tenantId: string, doctor?: string): string[] {
-  const cleanDoc = doctor?.trim() || '';
-  if (!cleanDoc) {
-    const rows = db
-      .prepare("SELECT slot FROM appointments WHERE tenant_id = ? AND status = 'confirmed'")
-      .all(tenantId) as { slot: string }[];
-    return rows.map(r => r.slot);
-  }
-  const escapedDoc = cleanDoc.replace(/[\\%_]/g, '\\$&');
+/** Two doctor names refer to the same person when one key equals or word-prefixes the other ("jena" vs "jena cardiology"). */
+function doctorKeysMatch(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  return a === b || a.startsWith(`${b} `) || b.startsWith(`${a} `);
+}
+
+/** Canonical keys of confirmed appointments for a doctor (or all doctors when none is given). */
+function getBookedSlotKeys(tenantId: string, doctor: string | undefined, isDemo: boolean): Set<string> {
+  const doctorKey = normalizeDoctorKey(doctor || '');
+  const todayIso = resolveClinicSlot('today 05:30 PM', Date.now(), { allowPast: true }).dateIso || '';
   const rows = db
     .prepare(
-      "SELECT slot FROM appointments WHERE tenant_id = ? AND status = 'confirmed' AND (LOWER(doctor) = LOWER(?) OR LOWER(doctor) LIKE LOWER(?) ESCAPE '\\')"
+      "SELECT slot_key, doctor_key FROM appointments WHERE tenant_id = ? AND status = 'confirmed' AND is_demo = ? AND slot_key IS NOT NULL AND slot_key >= ?"
     )
-    .all(tenantId, cleanDoc, `%${escapedDoc}%`) as { slot: string }[];
-  return rows.map(r => r.slot);
+    .all(tenantId, isDemo ? 1 : 0, todayIso) as { slot_key: string; doctor_key: string | null }[];
+  return new Set(
+    rows.filter(r => !doctorKey || doctorKeysMatch(r.doctor_key || '', doctorKey)).map(r => r.slot_key)
+  );
+}
+
+function isDoctorSlotTaken(tenantId: string, doctor: string, slotKey: string, isDemo: boolean): boolean {
+  const doctorKey = normalizeDoctorKey(doctor);
+  const rows = db
+    .prepare(
+      "SELECT doctor_key FROM appointments WHERE tenant_id = ? AND slot_key = ? AND status = 'confirmed' AND is_demo = ?"
+    )
+    .all(tenantId, slotKey, isDemo ? 1 : 0) as { doctor_key: string | null }[];
+  return rows.some(r => doctorKeysMatch(r.doctor_key || '', doctorKey));
+}
+
+function generateBookingRef(tenant: TenantConfig): string {
+  const prefix = (tenant.id.replace(/[^a-z]/gi, '').slice(0, 3) || 'APT').toUpperCase();
+  return `${prefix}-APT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 }
 
 interface PendingActionRow {
@@ -1208,9 +1393,18 @@ function executeServerToolWithDurability(params: {
   const { calledName, callArgs, tenant, sessionId, activeLang, userConfirmed, isDemo, idempotencyKey, req } = params;
 
   if (calledName === 'check_slot_availability') {
-    const booked = getBookedSlotsForDoctor(tenant.id, typeof callArgs.doctor === 'string' ? callArgs.doctor : undefined);
-    const availableSlots = computeAvailableSlots(booked);
-    return executeTenantTool(calledName, callArgs, tenant.name, activeLang, { availableSlots });
+    const bookedKeys = getBookedSlotKeys(
+      tenant.id,
+      typeof callArgs.doctor === 'string' ? callArgs.doctor : undefined,
+      Boolean(isDemo)
+    );
+    const dayText = typeof callArgs.day === 'string' ? callArgs.day : undefined;
+    const availableSlots = availableSlotLabels(dayText, bookedKeys);
+    return executeTenantTool(calledName, callArgs, tenant.name, activeLang, {
+      availableSlots: availableSlots ?? [],
+      day: dayText,
+      dayClosed: availableSlots === null,
+    });
   }
 
   const requiresConfirmationGate =
@@ -1271,7 +1465,7 @@ function executeServerToolWithDurability(params: {
 
   const generatedBookingRef =
     calledName === 'book_appointment' && callArgs.confirmed
-      ? `KAL-APT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`
+      ? generateBookingRef(tenant)
       : undefined;
 
   const toolResult = executeTenantTool(calledName, callArgs, tenant.name, activeLang, {
@@ -1315,20 +1509,32 @@ function executeServerToolWithDurability(params: {
 
       db.exec('BEGIN IMMEDIATE');
       try {
-        const bookedSlots = getBookedSlotsForDoctor(tenant.id, doctor);
-        if (isSlotAlreadyBooked(slot, bookedSlots)) {
+        const resolvedSlot = resolveClinicSlot(slot);
+        if (!resolvedSlot.valid || !resolvedSlot.key) {
+          db.exec('ROLLBACK');
+          return {
+            success: false,
+            toolName: calledName,
+            outputMessage: resolvedSlot.reason || 'That appointment slot is not available.',
+            data: { invalidSlot: true, actionId: pendingRow.id },
+          };
+        }
+        const slotKey = resolvedSlot.key;
+        const doctorKey = normalizeDoctorKey(doctor);
+        if (isDoctorSlotTaken(tenant.id, doctor, slotKey, Boolean(isDemo))) {
           db.prepare("UPDATE pending_actions SET status = 'conflict' WHERE id = ? AND status = 'pending'").run(
             pendingRow.id
           );
           db.exec('COMMIT');
-          const remaining = computeAvailableSlots(bookedSlots);
+          const remaining =
+            availableSlotLabels(resolvedSlot.dateIso, getBookedSlotKeys(tenant.id, doctor, Boolean(isDemo))) ?? [];
           return {
             success: false,
             toolName: calledName,
             outputMessage:
               remaining.length > 0
-                ? `Sorry, ${slot} with ${doctor} is already booked. Available open slots: ${remaining.join(', ')}.`
-                : `Sorry, ${slot} with ${doctor} is already booked and no open slots remain today.`,
+                ? `Sorry, ${slot} with ${doctor} is already booked. Open slots that day: ${remaining.join(', ')}.`
+                : `Sorry, ${slot} with ${doctor} is already booked and no open slots remain that day.`,
             data: {
               conflict: true,
               doctor,
@@ -1354,27 +1560,42 @@ function executeServerToolWithDurability(params: {
           };
         }
 
-        const bookingRef = String(
-          toolResult.data?.bookingRef || generatedBookingRef || `KAL-APT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`
-        );
+        let bookingRef = String(toolResult.data?.bookingRef || generatedBookingRef || generateBookingRef(tenant));
         const now = Date.now();
         const expiresAt = now + RETENTION_POLICY_DAYS.appointmentDays * 24 * 60 * 60 * 1000;
 
-        db.prepare(
-          'INSERT INTO appointments (id, tenant_id, session_id, doctor, slot, patient_name, status, action_id, created_at, expires_at, is_demo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(
-          bookingRef,
-          tenant.id,
-          sessionId,
-          doctor,
-          slot,
-          patientName,
-          'confirmed',
-          pendingRow.id,
-          now,
-          expiresAt,
-          isDemo ? 1 : 0
-        );
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            db.prepare(
+              'INSERT INTO appointments (id, tenant_id, session_id, doctor, slot, patient_name, status, action_id, created_at, expires_at, is_demo, slot_key, doctor_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            ).run(
+              bookingRef,
+              tenant.id,
+              sessionId,
+              doctor,
+              slot,
+              patientName,
+              'confirmed',
+              pendingRow.id,
+              now,
+              expiresAt,
+              isDemo ? 1 : 0,
+              slotKey,
+              doctorKey
+            );
+            break;
+          } catch (insertErr: any) {
+            // A reference-number collision is not a slot conflict: draw a new reference and retry.
+            const msg = String(insertErr?.message || '');
+            if (/appointments\.id\b/i.test(msg) && !/slot_key|doctor_key/i.test(msg) && attempt < 5) {
+              bookingRef = generateBookingRef(tenant);
+              continue;
+            }
+            throw insertErr;
+          }
+        }
+        toolResult.data = { ...(toolResult.data || {}), bookingRef };
+        toolResult.outputMessage = String(toolResult.outputMessage || '').replace(/KAL-APT-[A-Z0-9]+|[A-Z]{3}-APT-[A-Z0-9]+/g, bookingRef);
 
         toolResult.data = {
           ...(toolResult.data || {}),
@@ -1404,15 +1625,15 @@ function executeServerToolWithDurability(params: {
         }
         const errMsg = String(err?.message || err || '');
         if (/UNIQUE constraint failed/i.test(errMsg)) {
-          const bookedSlots = getBookedSlotsForDoctor(tenant.id, doctor);
-          const remaining = computeAvailableSlots(bookedSlots);
+          const retryDay = resolveClinicSlot(slot).dateIso;
+          const remaining = availableSlotLabels(retryDay, getBookedSlotKeys(tenant.id, doctor, Boolean(isDemo))) ?? [];
           return {
             success: false,
             toolName: calledName,
             outputMessage:
               remaining.length > 0
-                ? `Sorry, ${slot} with ${doctor} was just booked by another caller. Available open slots: ${remaining.join(', ')}.`
-                : `Sorry, ${slot} with ${doctor} is already booked and no open slots remain today.`,
+                ? `Sorry, ${slot} with ${doctor} was just booked by another caller. Open slots that day: ${remaining.join(', ')}.`
+                : `Sorry, ${slot} with ${doctor} is already booked and no open slots remain that day.`,
             data: {
               conflict: true,
               doctor,
@@ -1672,13 +1893,29 @@ app.post(
 
     const normalizedEmail = email.toLowerCase();
     const now = Date.now();
-    const emailThrottle = failedLoginByEmail.get(normalizedEmail);
-    if (emailThrottle && now - emailThrottle.windowStart <= 15 * 60 * 1000 && emailThrottle.count >= 5) {
+    const pairKey = `${normalizedEmail}|${req.ip || 'unknown'}`;
+    const pairThrottle = failedLoginByEmailAndIp.get(pairKey);
+    if (
+      pairThrottle &&
+      now - pairThrottle.windowStart <= LOGIN_FAILURE_WINDOW_MS &&
+      pairThrottle.count >= MAX_LOGIN_FAILURES_PER_EMAIL_AND_IP
+    ) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((pairThrottle.windowStart + LOGIN_FAILURE_WINDOW_MS - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
       return res.status(429).json({
-        error: 'Too many failed sign-in attempts for this account. Wait 15 minutes before trying again.',
+        error: 'Too many failed sign-in attempts from this device. Please wait before trying again.',
         code: 'RATE_LIMITED',
         retryable: true,
       });
+    }
+    // Many different IPs guessing the same account: slow every attempt down, but never lock the owner out.
+    const distributed = failedLoginByEmail.get(normalizedEmail);
+    if (
+      distributed &&
+      now - distributed.windowStart <= LOGIN_FAILURE_WINDOW_MS &&
+      distributed.count >= DISTRIBUTED_GUESSING_THRESHOLD
+    ) {
+      await new Promise(resolve => setTimeout(resolve, DISTRIBUTED_GUESSING_DELAY_MS));
     }
 
     const row = db
@@ -1700,11 +1937,16 @@ app.post(
     const validPassword = await verifyPasswordAsync(password, hashToCheck);
 
     if (!row || !validPassword) {
-      const existingBucket = failedLoginByEmail.get(normalizedEmail);
-      if (!existingBucket || now - existingBucket.windowStart > 15 * 60 * 1000) {
-        failedLoginByEmail.set(normalizedEmail, { count: 1, windowStart: now });
-      } else {
-        existingBucket.count += 1;
+      for (const [store, key] of [
+        [failedLoginByEmail, normalizedEmail],
+        [failedLoginByEmailAndIp, pairKey],
+      ] as const) {
+        const existingBucket = store.get(key);
+        if (!existingBucket || now - existingBucket.windowStart > LOGIN_FAILURE_WINDOW_MS) {
+          store.set(key, { count: 1, windowStart: now });
+        } else {
+          existingBucket.count += 1;
+        }
       }
       writeAuditLog({
         req,
@@ -1720,6 +1962,7 @@ app.post(
     }
 
     failedLoginByEmail.delete(normalizedEmail);
+    failedLoginByEmailAndIp.delete(pairKey);
     const allowedTenants = safeJsonParse<string[]>(row.allowed_tenants, []);
     const token = signSessionToken(
       {
@@ -2223,6 +2466,7 @@ app.delete('/api/session/data', requireAuthenticated, (req: AuthenticatedRequest
   const deletedIntegrations = Number(db.prepare('DELETE FROM integration_deliveries WHERE session_id = ?').run(sessionId).changes || 0);
   db.prepare('DELETE FROM consent_records WHERE session_id = ?').run(sessionId);
   db.prepare('DELETE FROM pending_actions WHERE session_id = ?').run(sessionId);
+  db.prepare('DELETE FROM turn_events WHERE session_id = ?').run(sessionId);
 
   writeAuditLog({
     req,
@@ -2268,12 +2512,15 @@ app.post('/api/user/wipe-all', requireSuperAdmin, (req: AuthenticatedRequest, re
     db.exec('DELETE FROM appointments');
     db.exec('DELETE FROM integration_deliveries');
     db.exec('DELETE FROM pending_actions');
+    db.exec('DELETE FROM turn_events');
     db.exec('DELETE FROM audit_logs');
     db.exec('DELETE FROM tenants');
 
-    const insertTenant = db.prepare('INSERT INTO tenants (id, data, updated_at) VALUES (?, ?, ?)');
-    for (const t of INITIAL_TENANTS) {
-      insertTenant.run(t.id, JSON.stringify(t), Date.now());
+    if (SEED_DEMO_DATA) {
+      const insertTenant = db.prepare('INSERT INTO tenants (id, data, updated_at) VALUES (?, ?, ?)');
+      for (const t of INITIAL_TENANTS) {
+        insertTenant.run(t.id, JSON.stringify(t), Date.now());
+      }
     }
 
     writeAuditLog({ req, action: 'workspace.wiped' });
@@ -2452,7 +2699,16 @@ app.patch(
       return res.status(403).json({ error: 'Forbidden: cannot modify another tenant appointment.' });
     }
 
-    db.prepare('UPDATE appointments SET status = ? WHERE id = ?').run(parsed.data.status, id);
+    try {
+      db.prepare('UPDATE appointments SET status = ? WHERE id = ?').run(parsed.data.status, id);
+    } catch (updateErr: any) {
+      if (/UNIQUE constraint failed/i.test(String(updateErr?.message || ''))) {
+        return res.status(409).json({
+          error: 'That doctor and time is already confirmed for another appointment, so this one cannot be re-confirmed.',
+        });
+      }
+      throw updateErr;
+    }
     writeAuditLog({
       req,
       action: 'appointment.updated',
@@ -2597,7 +2853,9 @@ app.post(
       return res.status(400).json({ error: 'Outbound webhook is not configured or enabled for this tenant.' });
     }
 
-    const secret = tenant.webhookConfig.signingSecret?.trim() || WEBHOOK_SIGNING_SECRET;
+    const secret = undecryptableWebhookTenants.has(tenant.id)
+      ? ''
+      : tenant.webhookConfig.signingSecret?.trim() || WEBHOOK_SIGNING_SECRET;
     if (!secret) {
       return res.status(400).json({ error: 'Webhook signing secret is not configured (set tenant secret or WEBHOOK_SIGNING_SECRET).' });
     }
@@ -2681,9 +2939,16 @@ app.get('/api/metrics/operational', requireAdmin, (req: AuthenticatedRequest, re
       .all(...allowed) as T[];
   };
 
-  const logRows = queryScoped<{ tenant_id: string; data: string }>('call_logs', 'tenant_id, data')
-    .map(r => safeJsonParse<CallLog | null>(r.data, null))
-    .filter((l): l is CallLog => Boolean(l));
+  const turnEventRows = queryScoped<any>('turn_events', '*', 'created_at DESC LIMIT 5000').map(r => ({
+    tenantId: r.tenant_id,
+    sessionId: r.session_id,
+    latencyMs: r.latency_ms,
+    statusCode: r.status_code,
+    isDemo: r.is_demo === 1,
+    isEmergency: r.is_emergency === 1,
+    toolName: r.tool_name ?? null,
+    toolSuccess: r.tool_success ?? null,
+  })) as TurnEventRecord[];
   const handoffRows = queryScoped<any>('handoff_tickets', '*')
     .map(r => ({
       id: r.id,
@@ -2730,8 +2995,8 @@ app.get('/api/metrics/operational', requireAdmin, (req: AuthenticatedRequest, re
     })) as IntegrationDelivery[];
 
   return res.json(
-    computeOperationalMetrics({
-      logs: logRows,
+    computeServerOperationalMetrics({
+      turnEvents: turnEventRows,
       handoffs: handoffRows,
       appointments: aptRows,
       integrations: intRows,
@@ -2979,6 +3244,44 @@ app.patch('/api/support/tickets/:id', requireAdmin, (req: AuthenticatedRequest, 
 // -------------------------------------------------------------
 // 10. POST /api/turn - Authenticated, Tenant-Isolated Turn Pipeline
 // -------------------------------------------------------------
+const TURN_EVENT_RETENTION_DAYS = 90;
+
+/** Persist the outcome and timing of one /api/turn call. Never throws: telemetry must not break a call. */
+function recordTurnEvent(event: {
+  tenantId: string;
+  sessionId: string;
+  latencyMs: number;
+  statusCode: number;
+  isDemo: boolean;
+  body: any;
+}): void {
+  try {
+    const firstTool = Array.isArray(event.body?.toolCalls) ? event.body.toolCalls[0] : undefined;
+    const toolName = typeof firstTool?.name === 'string' ? firstTool.name : null;
+    const awaitingConfirmation = Boolean(firstTool?.result?.requiresConfirmation);
+    const toolSuccess = toolName && !awaitingConfirmation ? (firstTool?.result?.success === false ? 0 : 1) : null;
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO turn_events (id, tenant_id, session_id, latency_ms, status_code, is_demo, is_emergency, tool_name, tool_success, language, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      `trn_${crypto.randomUUID()}`,
+      event.tenantId,
+      event.sessionId,
+      Math.max(0, Math.round(event.latencyMs)),
+      event.statusCode,
+      event.isDemo ? 1 : 0,
+      event.body?.isEmergency ? 1 : 0,
+      toolName,
+      toolSuccess,
+      typeof event.body?.language === 'string' ? event.body.language : null,
+      now,
+      now + TURN_EVENT_RETENTION_DAYS * 24 * 60 * 60 * 1000
+    );
+  } catch (err) {
+    console.warn(JSON.stringify({ level: 'warn', event: 'turn_event_record_failed', error: String(err) }));
+  }
+}
+
 app.post(
   '/api/turn',
   requireAuthenticated,
@@ -2992,6 +3295,26 @@ app.post(
 
     const { tenantId, userText, language, memory, history, idempotencyKey, demoMode } = parsed.data;
     const sessionId = req.authUser!.sessionId;
+
+    // Record what the server observed for this turn (outcome + timing), independent of anything the browser reports.
+    let capturedTurnBody: any = null;
+    let recordTurnTelemetry = true;
+    const sendJson = res.json.bind(res);
+    res.json = ((body: any) => {
+      capturedTurnBody = body;
+      return sendJson(body);
+    }) as typeof res.json;
+    res.once('finish', () => {
+      if (!recordTurnTelemetry) return;
+      recordTurnEvent({
+        tenantId,
+        sessionId,
+        latencyMs: performance.now() - startTurn,
+        statusCode: res.statusCode,
+        isDemo: Boolean(demoMode) || !aiClient,
+        body: capturedTurnBody,
+      });
+    });
 
     if (demoMode && !isDev && Boolean(aiClient) && !ALLOW_DEMO_MODE) {
       return res.status(403).json({
@@ -3043,6 +3366,7 @@ app.post(
         }
         const parsedCached = safeJsonParse<Record<string, unknown> | null>(cachedAction.result_json, null);
         if (parsedCached) {
+          recordTurnTelemetry = false; // an idempotent replay is not a new turn
           return res.json(parsedCached);
         }
       }
@@ -3617,7 +3941,7 @@ app.post(
 // -------------------------------------------------------------
 // 11. POST /api/benchmark/run - Deterministic Routing Test Harness
 // -------------------------------------------------------------
-app.post('/api/benchmark/run', requireAuthenticated, async (_req, res) => {
+app.post('/api/benchmark/run', requireAdmin, asyncHandler(async (_req, res) => {
   const defaultTenant = INITIAL_TENANTS[0];
   const results = [];
 
@@ -3695,7 +4019,7 @@ app.post('/api/benchmark/run', requireAuthenticated, async (_req, res) => {
     avgLatency,
     cases: results,
   });
-});
+}));
 
 // Return explicit 404 JSON for unknown /api/* routes before SPA static fallback
 app.use('/api', (_req, res) => {

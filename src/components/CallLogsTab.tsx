@@ -30,8 +30,6 @@ import {
   OperationalMetricsSummary,
   WorkspaceUserRecord,
 } from '../types';
-import { calculatePercentiles } from '../utils/latencyTracker';
-import { computeOperationalMetrics } from '../utils/operationalMetrics';
 
 interface CallLogsTabProps {
   logs: CallLog[];
@@ -83,23 +81,29 @@ export const CallLogsTab: React.FC<CallLogsTabProps> = ({
   const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
   const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
 
-  // Compute all metrics strictly from actual data
-  const allLatencies = logs
-    .map(l => l.metrics?.averageLatencyMs)
-    .filter((l): l is number => typeof l === 'number' && l > 0);
-
-  const stats = calculatePercentiles(allLatencies);
+  // Every KPI below comes from facts the server recorded itself (see /api/metrics/operational).
+  // Fields posted by the browser (task completed, average latency, satisfaction) are display-only and never feed KPIs.
   const totalDuration = logs.reduce((acc, l) => acc + (l.durationSeconds || 0), 0);
 
-  const completedCalls = logs.filter(l => l.metrics?.taskCompleted).length;
-  const taskCompletionRate = logs.length > 0 ? Math.round((completedCalls / logs.length) * 100) : 0;
   const bargeInRate = logs.length > 0
     ? Math.round((logs.filter(l => (l.metrics?.bargeInCount || 0) > 0).length / logs.length) * 100)
     : 0;
 
-  const kpis =
-    operationalMetrics ||
-    computeOperationalMetrics({ logs, handoffs, appointments, integrations });
+  const kpis: OperationalMetricsSummary = operationalMetrics ?? {
+    totalSessions: 0,
+    containmentRatePct: 0,
+    handoffRatePct: 0,
+    bookingCompletionRatePct: 0,
+    confirmedAppointments: 0,
+    p50LatencyMs: 0,
+    p95LatencyMs: 0,
+    failedToolCallsCount: 0,
+    safetyEscalationsCount: 0,
+    webhookSuccessRatePct: 0,
+    deliveredCount: 0,
+    failedDeliveriesCount: 0,
+  };
+  const hasServerData = kpis.totalSessions > 0;
 
   const handleDownloadIcs = async (aptId: string) => {
     if (!authToken) return;
@@ -281,10 +285,10 @@ export const CallLogsTab: React.FC<CallLogsTabProps> = ({
             <span>Median p50</span>
           </div>
           <span className="text-2xl font-bold text-emerald-400 font-mono tabular-nums">
-            {stats.count > 0 ? `${stats.p50}ms` : 'No data yet'}
+            {hasServerData ? `${kpis.p50LatencyMs}ms` : 'No data yet'}
           </span>
           <span className="text-[11px] text-slate-400 block mt-1 font-mono">
-            {stats.count > 0 ? `${stats.count} calls measured` : 'Awaiting calls'}
+            {hasServerData ? `${kpis.totalSessions} sessions, server-measured` : 'Awaiting calls'}
           </span>
         </div>
 
@@ -294,23 +298,23 @@ export const CallLogsTab: React.FC<CallLogsTabProps> = ({
             <span>Tail p95</span>
           </div>
           <span className="text-2xl font-bold text-amber-400 font-mono tabular-nums">
-            {stats.count > 0 ? `${stats.p95}ms` : 'No data yet'}
+            {hasServerData ? `${kpis.p95LatencyMs}ms` : 'No data yet'}
           </span>
           <span className="text-[11px] text-slate-400 block mt-1 font-mono">
-            {stats.count > 0 ? '95th percentile' : 'Awaiting calls'}
+            {hasServerData ? '95th percentile of turn time' : 'Awaiting calls'}
           </span>
         </div>
 
         <div className="bg-[#0D111A] border border-white/[0.08] rounded-2xl p-4 shadow-xl">
           <div className="flex items-center gap-1.5 text-slate-400 text-xs mb-1 font-medium">
             <CheckCircle2 className="w-3.5 h-3.5 text-blue-400" />
-            <span>Task Completion</span>
+            <span>Containment (no staff handoff)</span>
           </div>
           <span className="text-2xl font-bold text-blue-400 font-mono tabular-nums">
-            {logs.length > 0 ? `${taskCompletionRate}%` : 'No data yet'}
+            {hasServerData ? `${kpis.containmentRatePct}%` : 'No data yet'}
           </span>
           <span className="text-[11px] text-slate-400 block mt-1 font-mono">
-            {logs.length > 0 ? `${completedCalls}/${logs.length} completed` : 'Awaiting calls'}
+            {hasServerData ? `${kpis.totalSessions} server-recorded sessions` : 'Awaiting calls'}
           </span>
         </div>
 
@@ -330,7 +334,7 @@ export const CallLogsTab: React.FC<CallLogsTabProps> = ({
         <div className="bg-[#0D111A] border border-white/[0.08] rounded-2xl p-4 shadow-xl">
           <div className="flex items-center gap-1.5 text-slate-400 text-xs mb-1 font-medium">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Barge-in Rate</span>
+            <span>Barge-in Rate (browser-reported)</span>
           </div>
           <span className="text-2xl font-bold text-white font-mono tabular-nums">
             {logs.length > 0 ? `${bargeInRate}%` : 'No data yet'}
@@ -354,7 +358,7 @@ export const CallLogsTab: React.FC<CallLogsTabProps> = ({
             <div className="p-3 rounded-xl bg-black/40 border border-white/[0.06]">
               <span className="text-slate-400 block">AI Containment Rate</span>
               <span className="text-xl font-bold font-mono text-emerald-400 tabular-nums">
-                {kpis.totalSessions > 0 ? `${kpis.containmentRatePct}%` : '—'}
+                {hasServerData ? `${kpis.containmentRatePct}%` : '—'}
               </span>
               <span className="text-[10px] text-slate-500 block font-mono">Handoff: {kpis.handoffRatePct}%</span>
             </div>

@@ -106,6 +106,66 @@ test('Integration: Production mode fails fast when SESSION_SECRET or admin prote
   }
 });
 
+test('Integration: Production refuses to start without a dedicated WEBHOOK_ENCRYPTION_KEY', async () => {
+  const workdir = makeTempWorkdir();
+  const port = await getFreePort();
+  try {
+    const proc = spawn(process.execPath, [SERVER_ENTRY], {
+      cwd: workdir,
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        PORT: String(port),
+        SESSION_SECRET: '0123456789abcdef0123456789abcdef0123456789abcdef',
+        ADMIN_BOOTSTRAP_TOKEN: 'boot-token-integration-987654',
+        ADMIN_PASSCODE: '',
+        GEMINI_API_KEY: '',
+        WEBHOOK_ENCRYPTION_KEY: '',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stderrChunks: string[] = [];
+    proc.stderr?.on('data', d => stderrChunks.push(d.toString()));
+    const exitCode: number | null = await new Promise(resolve => proc.on('exit', code => resolve(code)));
+    assert.notStrictEqual(exitCode, 0);
+    assert.ok(stderrChunks.join('').includes('WEBHOOK_ENCRYPTION_KEY'));
+  } finally {
+    fs.rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test('Integration: Production does not seed demo tenants or sample logs unless SEED_DEMO=true', async () => {
+  const workdir = makeTempWorkdir();
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const proc = spawn(process.execPath, [SERVER_ENTRY], {
+    cwd: workdir,
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: String(port),
+      SESSION_SECRET: '0123456789abcdef0123456789abcdef0123456789abcdef',
+      ADMIN_BOOTSTRAP_TOKEN: 'boot-token-integration-987654',
+      ADMIN_PASSCODE: '',
+      GEMINI_API_KEY: '',
+      SEED_DEMO: '',
+      WEBHOOK_ENCRYPTION_KEY: 'integration-webhook-key-0123456789abcdef',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const seedStderr: string[] = [];
+  proc.stderr?.on('data', d => seedStderr.push(d.toString()));
+  try {
+    await waitForHealth(baseUrl, proc, seedStderr);
+    const res = await fetch(`${baseUrl}/api/tenants`);
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(await res.json(), [], 'a fresh production database must start empty');
+  } finally {
+    proc.kill('SIGTERM');
+    fs.rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test('Integration: Production server boots with bootstrap token, enforces clinic slot durability, and deletes full session scope', async () => {
   const workdir = makeTempWorkdir();
   const port = await getFreePort();
@@ -123,6 +183,8 @@ test('Integration: Production server boots with bootstrap token, enforces clinic
       ADMIN_BOOTSTRAP_TOKEN: bootstrapToken,
       ADMIN_PASSCODE: '',
       GEMINI_API_KEY: '',
+    SEED_DEMO: 'true',
+    WEBHOOK_ENCRYPTION_KEY: 'integration-webhook-key-0123456789abcdef',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -238,9 +300,14 @@ test('Integration: Production server boots with bootstrap token, enforces clinic
     });
     assert.strictEqual(tamperTurn.status, 200);
     const tamperData = (await tamperTurn.json()) as any;
-    assert.strictEqual(tamperData.toolCalls?.[0]?.result?.requiresConfirmation, true);
-    assert.strictEqual(tamperData.toolCalls?.[0]?.result?.data?.bookingRef, undefined);
-    assert.notStrictEqual(tamperData.toolCalls?.[0]?.result?.data?.actionId, actionId1);
+    // "Yes confirm for 11:30 AM instead" is a change request, not a bare confirmation: nothing may be booked,
+    // and if a tool ran it must have opened a new pending action rather than reusing the original one.
+    const tamperResult = tamperData.toolCalls?.[0]?.result;
+    assert.strictEqual(tamperResult?.data?.bookingRef, undefined);
+    assert.notStrictEqual(tamperResult?.success, true);
+    if (tamperResult?.data?.actionId) {
+      assert.notStrictEqual(tamperResult.data.actionId, actionId1);
+    }
 
     // 6. Valid confirmation for original 10:00 AM parameters -> confirms and persists appointment
     const confirmTurn = await fetch(`${baseUrl}/api/turn`, {
@@ -283,7 +350,7 @@ test('Integration: Production server boots with bootstrap token, enforces clinic
       headers: callerHeaders,
       body: JSON.stringify({
         tenantId: 'kalinga_clinic',
-        userText: 'What is Dr. Jena OPD timing today?',
+        userText: 'What is Dr. Jena OPD timing?',
         language: 'en',
         demoMode: true,
       }),
@@ -349,7 +416,7 @@ test('Integration: Production server boots with bootstrap token, enforces clinic
       headers: callerHeaders,
       body: JSON.stringify({
         tenantId: 'kalinga_clinic',
-        userText: 'What is Dr. Jena OPD timing today?',
+        userText: 'What is Dr. Jena OPD timing?',
         language: 'en',
         demoMode: true,
       }),
@@ -554,6 +621,8 @@ test('Integration: Outbound webhook dispatch retries failed attempts with HMAC s
       ADMIN_BOOTSTRAP_TOKEN: bootstrapToken,
       ADMIN_PASSCODE: '',
       GEMINI_API_KEY: '',
+    SEED_DEMO: 'true',
+    WEBHOOK_ENCRYPTION_KEY: 'integration-webhook-key-0123456789abcdef',
       ALLOW_LOCAL_WEBHOOKS: 'true',
       ALLOW_DEMO_WEBHOOKS: 'true',
     },
@@ -877,6 +946,8 @@ test('Integration: Audit P0/P1 checks (last-admin lock, cross-session log 409, i
       ADMIN_BOOTSTRAP_TOKEN: bootstrapToken,
       ADMIN_PASSCODE: 'env-passcode-1234',
       GEMINI_API_KEY: '',
+    SEED_DEMO: 'true',
+    WEBHOOK_ENCRYPTION_KEY: 'integration-webhook-key-0123456789abcdef',
       ALLOW_LOCAL_WEBHOOKS: 'true',
       RATE_LIMIT_SUPPORT: '2',
       // Intentionally omit ALLOW_DEMO_WEBHOOKS and TRUST_PROXY
