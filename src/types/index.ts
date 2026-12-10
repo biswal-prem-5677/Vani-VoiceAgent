@@ -235,6 +235,9 @@ export interface OperationalMetricsSummary {
   webhookSuccessRatePct: number;
   deliveredCount: number;
   failedDeliveriesCount: number;
+  /** Model tokens consumed by live (non-demo) turns in the selected scope. */
+  promptTokens?: number;
+  outputTokens?: number;
 }
 
 export interface WorkspaceUserRecord {

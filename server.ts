@@ -385,6 +385,8 @@ ensureColumn('handoff_tickets', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('appointments', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('appointments', 'slot_key', 'TEXT');
 ensureColumn('appointments', 'doctor_key', 'TEXT');
+ensureColumn('turn_events', 'prompt_tokens', 'INTEGER');
+ensureColumn('turn_events', 'output_tokens', 'INTEGER');
 ensureColumn('pending_actions', 'created_request_id', 'TEXT');
 ensureColumn('pending_actions', 'expires_at', 'INTEGER');
 ensureColumn('users', 'revoked', 'INTEGER NOT NULL DEFAULT 0');
@@ -601,6 +603,10 @@ function migrateWebhookSecretsAtRest(): void {
 migrateWebhookSecretsAtRest();
 
 // Retention purge worker across transcripts, safety handoffs, support tickets, appointments, and stale pending confirmations
+// Consent evidence and the audit trail are kept longer than call data, but not forever.
+const CONSENT_RECORD_RETENTION_DAYS = parsePositiveEnvInt(process.env.CONSENT_RECORD_RETENTION_DAYS, 365);
+const AUDIT_LOG_RETENTION_DAYS = Math.max(30, parsePositiveEnvInt(process.env.AUDIT_LOG_RETENTION_DAYS, 365));
+
 function purgeExpiredRecords(): number {
   const now = Date.now();
   const stalePendingCutoff = now - RETENTION_POLICY_DAYS.pendingActionHours * 60 * 60 * 1000;
@@ -612,6 +618,16 @@ function purgeExpiredRecords(): number {
     total += Number(db.prepare('DELETE FROM appointments WHERE expires_at IS NOT NULL AND expires_at <= ?').run(now).changes || 0);
     total += Number(db.prepare('DELETE FROM integration_deliveries WHERE expires_at IS NOT NULL AND expires_at <= ?').run(now).changes || 0);
     total += Number(db.prepare('DELETE FROM turn_events WHERE expires_at <= ?').run(now).changes || 0);
+    total += Number(
+      db
+        .prepare('DELETE FROM consent_records WHERE updated_at <= ?')
+        .run(now - CONSENT_RECORD_RETENTION_DAYS * 24 * 60 * 60 * 1000).changes || 0
+    );
+    total += Number(
+      db
+        .prepare('DELETE FROM audit_logs WHERE created_at <= ?')
+        .run(now - AUDIT_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000).changes || 0
+    );
     total += Number(
       db
         .prepare(
@@ -629,7 +645,7 @@ function purgeExpiredRecords(): number {
 purgeExpiredRecords();
 setInterval(() => {
   purgeExpiredRecords();
-}, 15 * 60 * 1000).unref();
+}, parsePositiveEnvInt(process.env.RETENTION_SWEEP_INTERVAL_MS, 15 * 60 * 1000)).unref();
 
 // -------------------------------------------------------------
 // 2. Bounded Rate Limiting & Per-Email Login Throttle
@@ -728,13 +744,29 @@ app.use('/api', generalApiLimiter);
 // 3. Gemini API Client (Server-side Only)
 // -------------------------------------------------------------
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim();
+// Optional override for the Gemini endpoint (corporate proxy, regional gateway, or the local fake used by the test suite).
+const GEMINI_BASE_URL = process.env.GEMINI_BASE_URL?.trim();
+// Time budgets for one voice turn. The deadline bounds the whole turn (primary + fallback + retry + tool rounds).
+const TURN_DEADLINE_MS = parsePositiveEnvInt(process.env.TURN_DEADLINE_MS, 9000);
+const MODEL_PRIMARY_TIMEOUT_MS = parsePositiveEnvInt(process.env.MODEL_PRIMARY_TIMEOUT_MS, 3500);
+const MODEL_FALLBACK_TIMEOUT_MS = parsePositiveEnvInt(process.env.MODEL_FALLBACK_TIMEOUT_MS, 6500);
+// Voice replies are short. Thinking tokens count toward this limit on thinking models, so keep headroom.
+const GEMINI_MAX_OUTPUT_TOKENS = parsePositiveEnvInt(process.env.GEMINI_MAX_OUTPUT_TOKENS, 1024);
+const GEMINI_TEMPERATURE = (() => {
+  const raw = Number.parseFloat(process.env.GEMINI_TEMPERATURE || '');
+  return Number.isFinite(raw) && raw >= 0 && raw <= 2 ? raw : 0.3;
+})();
+const MIN_MODEL_CALL_BUDGET_MS = 300;
 let aiClient: GoogleGenAI | null = null;
 let primaryModelCooldownUntil = 0;
 let primaryModelConsecutiveFailures = 0;
 
 if (GEMINI_API_KEY) {
   try {
-    aiClient = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+    aiClient = new GoogleGenAI({
+      apiKey: GEMINI_API_KEY,
+      ...(GEMINI_BASE_URL ? { httpOptions: { baseUrl: GEMINI_BASE_URL } } : {}),
+    });
   } catch (err) {
     console.error('Failed to initialize Gemini client on server:', err);
   }
@@ -2211,6 +2243,15 @@ app.post('/api/auth/users/:id/revoke', requireSuperAdmin, (req: AuthenticatedReq
 // -------------------------------------------------------------
 // 6. Multi-Tenant Endpoints (Public Summaries vs Scoped Admin)
 // -------------------------------------------------------------
+// Optional: restrict which tenants the unauthenticated widget can list (comma-separated ids).
+// A deployment that serves one customer should set this to that customer's tenant id.
+const PUBLIC_TENANT_IDS = new Set(
+  (process.env.PUBLIC_TENANT_IDS || '')
+    .split(',')
+    .map(v => v.trim())
+    .filter(Boolean)
+);
+
 app.get(
   '/api/tenants',
   asyncHandler(async (req, res) => {
@@ -2225,7 +2266,8 @@ app.get(
       return res.json(scoped);
     }
 
-    return res.json(allTenants.map(toPublicTenantSummary));
+    const visible = PUBLIC_TENANT_IDS.size > 0 ? allTenants.filter(t => PUBLIC_TENANT_IDS.has(t.id)) : allTenants;
+    return res.json(visible.map(toPublicTenantSummary));
   })
 );
 
@@ -2836,6 +2878,77 @@ app.get('/api/integrations', requireAdmin, (req: AuthenticatedRequest, res) => {
   return res.json(filtered);
 });
 
+// Deliveries are persisted as `pending` before dispatch. If the process dies mid-flight, they would stay pending
+// forever, so a small worker re-sends anything pending for longer than a normal delivery could take.
+// Receivers dedupe on the idempotency key, so an occasional repeat is safe.
+const WEBHOOK_RECOVERY_INTERVAL_MS = parsePositiveEnvInt(process.env.WEBHOOK_RECOVERY_INTERVAL_MS, 30_000);
+const WEBHOOK_RECOVERY_STALE_MS = parsePositiveEnvInt(process.env.WEBHOOK_RECOVERY_STALE_MS, 60_000);
+let webhookRecoveryRunning = false;
+
+async function recoverPendingWebhookDeliveries(): Promise<number> {
+  if (webhookRecoveryRunning) return 0;
+  webhookRecoveryRunning = true;
+  let recovered = 0;
+  try {
+    const cutoff = Date.now() - WEBHOOK_RECOVERY_STALE_MS;
+    const stale = db
+      .prepare("SELECT * FROM integration_deliveries WHERE status = 'pending' AND updated_at <= ? ORDER BY created_at ASC LIMIT 20")
+      .all(cutoff) as any[];
+    for (const row of stale) {
+      // Atomic claim so two sweeps (or instances sharing the volume) never take the same row.
+      const claimed = db
+        .prepare("UPDATE integration_deliveries SET updated_at = ? WHERE id = ? AND status = 'pending' AND updated_at <= ?")
+        .run(Date.now(), row.id, cutoff);
+      if (Number(claimed.changes || 0) !== 1) continue;
+
+      const tenant = getTenantByIdStrict(row.tenant_id);
+      const cfg = tenant?.webhookConfig;
+      const secretUndecryptable = tenant ? undecryptableWebhookTenants.has(tenant.id) : false;
+      const secret = secretUndecryptable ? '' : cfg?.signingSecret?.trim() || WEBHOOK_SIGNING_SECRET;
+      if (!tenant || !cfg?.enabled || !cfg.url || !secret) {
+        db.prepare("UPDATE integration_deliveries SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?").run(
+          'Recovery skipped: webhook is no longer configured or its secret is unavailable.',
+          Date.now(),
+          row.id
+        );
+        continue;
+      }
+      const outcome = await dispatchWebhookWithRetry({
+        targetUrl: cfg.url,
+        signingSecret: secret,
+        secretHeaderName: cfg.secretHeaderName,
+        payloadJson: row.payload_json,
+        idempotencyKey: row.idempotency_key,
+        allowLocal: ALLOW_LOCAL_WEBHOOKS,
+        maxAttempts: 3,
+        backoffMs: [0, 150, 350],
+        timeoutMs: 2500,
+      });
+      db.prepare(
+        'UPDATE integration_deliveries SET target_url = ?, status = ?, attempt_count = ?, last_status_code = ?, last_error = ?, latency_ms = ?, updated_at = ? WHERE id = ?'
+      ).run(
+        cfg.url,
+        outcome.status,
+        Number(row.attempt_count || 0) + outcome.attemptCount,
+        outcome.lastStatusCode,
+        outcome.lastError,
+        outcome.latencyMs,
+        Date.now(),
+        row.id
+      );
+      recovered += 1;
+      logStructuredEvent('info', 'webhook.recovered', { deliveryId: row.id, status: outcome.status });
+    }
+  } catch (err) {
+    logStructuredEvent('error', 'webhook.recovery_failed', { error: String(err) });
+  } finally {
+    webhookRecoveryRunning = false;
+  }
+  return recovered;
+}
+setInterval(() => void recoverPendingWebhookDeliveries(), WEBHOOK_RECOVERY_INTERVAL_MS).unref();
+setTimeout(() => void recoverPendingWebhookDeliveries(), Math.min(5000, WEBHOOK_RECOVERY_INTERVAL_MS)).unref();
+
 app.post(
   '/api/integrations/:id/retry',
   requireAdmin,
@@ -2948,6 +3061,8 @@ app.get('/api/metrics/operational', requireAdmin, (req: AuthenticatedRequest, re
     isEmergency: r.is_emergency === 1,
     toolName: r.tool_name ?? null,
     toolSuccess: r.tool_success ?? null,
+    promptTokens: r.prompt_tokens ?? null,
+    outputTokens: r.output_tokens ?? null,
   })) as TurnEventRecord[];
   const handoffRows = queryScoped<any>('handoff_tickets', '*')
     .map(r => ({
@@ -3254,6 +3369,7 @@ function recordTurnEvent(event: {
   statusCode: number;
   isDemo: boolean;
   body: any;
+  usage?: { promptTokens: number; outputTokens: number };
 }): void {
   try {
     const firstTool = Array.isArray(event.body?.toolCalls) ? event.body.toolCalls[0] : undefined;
@@ -3262,7 +3378,7 @@ function recordTurnEvent(event: {
     const toolSuccess = toolName && !awaitingConfirmation ? (firstTool?.result?.success === false ? 0 : 1) : null;
     const now = Date.now();
     db.prepare(
-      'INSERT INTO turn_events (id, tenant_id, session_id, latency_ms, status_code, is_demo, is_emergency, tool_name, tool_success, language, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      'INSERT INTO turn_events (id, tenant_id, session_id, latency_ms, status_code, is_demo, is_emergency, tool_name, tool_success, language, created_at, expires_at, prompt_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
     ).run(
       `trn_${crypto.randomUUID()}`,
       event.tenantId,
@@ -3275,7 +3391,9 @@ function recordTurnEvent(event: {
       toolSuccess,
       typeof event.body?.language === 'string' ? event.body.language : null,
       now,
-      now + TURN_EVENT_RETENTION_DAYS * 24 * 60 * 60 * 1000
+      now + TURN_EVENT_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+      event.usage ? event.usage.promptTokens : null,
+      event.usage ? event.usage.outputTokens : null
     );
   } catch (err) {
     console.warn(JSON.stringify({ level: 'warn', event: 'turn_event_record_failed', error: String(err) }));
@@ -3313,6 +3431,7 @@ app.post(
         statusCode: res.statusCode,
         isDemo: Boolean(demoMode) || !aiClient,
         body: capturedTurnBody,
+        usage: res.locals.turnUsage,
       });
     });
 
@@ -3326,7 +3445,9 @@ app.post(
 
     // Strict tenant resolution (no silent fallback to tenant 0)
     const tenant = getTenantByIdStrict(tenantId);
-    if (!tenant) {
+    const tenantHiddenFromPublic =
+      PUBLIC_TENANT_IDS.size > 0 && !PUBLIC_TENANT_IDS.has(tenantId) && !canAccessTenant(req.authUser, tenantId);
+    if (!tenant || tenantHiddenFromPublic) {
       return res.status(404).json({
         error: `Unknown tenantId "${tenantId}". Select a valid tenant before sending turns.`,
         code: 'TENANT_NOT_FOUND',
@@ -3653,25 +3774,46 @@ app.post(
 
     let activeModelUsed = GEMINI_CHAT_MODEL;
 
+    const turnDeadlineAt = startTurn + TURN_DEADLINE_MS;
+    let promptTokensUsed = 0;
+    let outputTokensUsed = 0;
     const invokeModelWithTimeout = async (
       modelName: string,
       contents: Content[],
       useLowThinking: boolean,
       timeoutMs: number
     ) => {
+      // Never let one slow model call push the whole turn past its deadline.
+      const remainingMs = turnDeadlineAt - performance.now();
+      if (remainingMs < MIN_MODEL_CALL_BUDGET_MS) {
+        const deadlineErr: any = new Error(`Turn deadline of ${TURN_DEADLINE_MS}ms exceeded before calling ${modelName}`);
+        deadlineErr.name = 'TurnDeadlineExceeded';
+        throw deadlineErr;
+      }
+      const effectiveTimeoutMs = Math.min(timeoutMs, Math.floor(remainingMs));
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new Error(`Timeout after ${timeoutMs}ms on ${modelName}`)), timeoutMs);
+      const timer = setTimeout(
+        () => controller.abort(new Error(`Timeout after ${effectiveTimeoutMs}ms on ${modelName}`)),
+        effectiveTimeoutMs
+      );
       try {
-        return await aiClient!.models.generateContent({
+        const result = await aiClient!.models.generateContent({
           model: modelName,
           contents,
           config: {
             systemInstruction,
             abortSignal: controller.signal,
+            maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
+            temperature: GEMINI_TEMPERATURE,
             ...(useLowThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
             tools: toolDeclarations.length > 0 ? [{ functionDeclarations: toolDeclarations }] : undefined,
           },
         });
+        promptTokensUsed += Number(result.usageMetadata?.promptTokenCount || 0);
+        outputTokensUsed +=
+          Number(result.usageMetadata?.candidatesTokenCount || 0) + Number(result.usageMetadata?.thoughtsTokenCount || 0);
+        res.locals.turnUsage = { promptTokens: promptTokensUsed, outputTokens: outputTokensUsed };
+        return result;
       } finally {
         clearTimeout(timer);
       }
@@ -3683,7 +3825,7 @@ app.post(
       if (canUsePrimary) {
         try {
           activeModelUsed = GEMINI_CHAT_MODEL;
-          const result = await invokeModelWithTimeout(GEMINI_CHAT_MODEL, contents, true, 3500);
+          const result = await invokeModelWithTimeout(GEMINI_CHAT_MODEL, contents, true, MODEL_PRIMARY_TIMEOUT_MS);
           primaryModelConsecutiveFailures = 0;
           primaryModelCooldownUntil = 0;
           return result;
@@ -3698,6 +3840,9 @@ app.post(
           });
 
           if (status === 401 || status === 403 || /PERMISSION_DENIED|API_KEY_INVALID/i.test(msg)) {
+            throw firstErr;
+          }
+          if (firstErr?.name === 'TurnDeadlineExceeded') {
             throw firstErr;
           }
 
@@ -3717,7 +3862,7 @@ app.post(
 
       activeModelUsed = GEMINI_FALLBACK_MODEL;
       try {
-        return await invokeModelWithTimeout(GEMINI_FALLBACK_MODEL, contents, false, 6500);
+        return await invokeModelWithTimeout(GEMINI_FALLBACK_MODEL, contents, false, MODEL_FALLBACK_TIMEOUT_MS);
       } catch (liteErr: any) {
         const msg = String(liteErr?.message || liteErr || '');
         const status = Number(liteErr?.status || 0);
@@ -3730,7 +3875,7 @@ app.post(
             /UNAVAILABLE|RESOURCE_EXHAUSTED|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg));
         if (!isTransient) throw liteErr;
         await new Promise(resolve => setTimeout(resolve, 350));
-        return await invokeModelWithTimeout(GEMINI_FALLBACK_MODEL, contents, false, 6500);
+        return await invokeModelWithTimeout(GEMINI_FALLBACK_MODEL, contents, false, MODEL_FALLBACK_TIMEOUT_MS);
       }
     };
 
@@ -3925,6 +4070,19 @@ app.post(
           error: 'The AI model rejected the request parameters.',
           code: 'INVALID_ARGUMENT',
           retryable: false,
+        });
+      }
+
+      if (
+        llmErr?.name === 'TurnDeadlineExceeded' ||
+        llmErr?.name === 'AbortError' ||
+        /Timeout after|deadline|aborted|timed out/i.test(errMsg)
+      ) {
+        return res.status(504).json({
+          error: 'The AI model took too long to answer. Please try again, or ask for a staff member.',
+          code: 'MODEL_TIMEOUT',
+          retryable: true,
+          offlineDemoAvailable: true,
         });
       }
 

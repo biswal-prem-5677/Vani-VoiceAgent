@@ -18,6 +18,9 @@ export interface TurnEventRecord {
   toolName: string | null;
   /** 1 = tool succeeded, 0 = tool failed, null = no tool or still awaiting confirmation. */
   toolSuccess: number | null;
+  /** Model tokens consumed by this turn, when the model was called. */
+  promptTokens?: number | null;
+  outputTokens?: number | null;
 }
 
 /**
@@ -67,6 +70,8 @@ export function computeServerOperationalMetrics(input: {
     webhookSuccessRatePct: pct(deliveredCount, activeDeliveries.length),
     deliveredCount,
     failedDeliveriesCount,
+    promptTokens: liveTurns.reduce((sum, t) => sum + (t.promptTokens || 0), 0),
+    outputTokens: liveTurns.reduce((sum, t) => sum + (t.outputTokens || 0), 0),
   };
 }
 
