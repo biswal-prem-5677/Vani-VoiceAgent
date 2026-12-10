@@ -93,7 +93,7 @@ export async function startAppServer(extraEnv: Record<string, string> = {}): Pro
         proc.kill('SIGTERM');
         await new Promise(resolve => proc.once('exit', resolve));
       }
-      fs.rmSync(workdir, { recursive: true, force: true });
+      fs.rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     },
   };
 }

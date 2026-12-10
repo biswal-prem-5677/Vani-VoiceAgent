@@ -102,7 +102,7 @@ test('Integration: Production mode fails fast when SESSION_SECRET or admin prote
     const errText = stderrChunks.join('');
     assert.ok(errText.includes('SESSION_SECRET'), 'Stderr must explain missing SESSION_SECRET');
   } finally {
-    fs.rmSync(workdir, { recursive: true, force: true });
+    fs.rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -130,7 +130,7 @@ test('Integration: Production refuses to start without a dedicated WEBHOOK_ENCRY
     assert.notStrictEqual(exitCode, 0);
     assert.ok(stderrChunks.join('').includes('WEBHOOK_ENCRYPTION_KEY'));
   } finally {
-    fs.rmSync(workdir, { recursive: true, force: true });
+    fs.rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -162,7 +162,8 @@ test('Integration: Production does not seed demo tenants or sample logs unless S
     assert.deepStrictEqual(await res.json(), [], 'a fresh production database must start empty');
   } finally {
     proc.kill('SIGTERM');
-    fs.rmSync(workdir, { recursive: true, force: true });
+    await new Promise(resolve => proc.once('exit', resolve));
+    fs.rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -572,7 +573,7 @@ test('Integration: Production server boots with bootstrap token, enforces clinic
   } finally {
     proc.kill('SIGTERM');
     await new Promise(resolve => proc.once('exit', resolve));
-    fs.rmSync(workdir, { recursive: true, force: true });
+    fs.rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -914,7 +915,7 @@ test('Integration: Outbound webhook dispatch retries failed attempts with HMAC s
     webhookServer.close();
     proc.kill('SIGTERM');
     await new Promise(resolve => proc.once('exit', resolve));
-    fs.rmSync(workdir, { recursive: true, force: true });
+    fs.rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1246,7 +1247,7 @@ test('Integration: Audit P0/P1 checks (last-admin lock, cross-session log 409, i
     webhookServer.close();
     proc.kill('SIGTERM');
     await new Promise(resolve => proc.once('exit', resolve));
-    fs.rmSync(workdir, { recursive: true, force: true });
+    fs.rmSync(workdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 

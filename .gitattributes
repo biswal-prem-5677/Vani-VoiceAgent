@@ -1,0 +1,7 @@
+# Keep line endings identical on every OS so tests, hashes and shell scripts behave the same on Windows CI.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.webp binary
+*.jpg binary
+*.woff2 binary
