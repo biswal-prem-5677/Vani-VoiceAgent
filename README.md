@@ -1,3 +1,5 @@
+<p align="center"><img src="https://raw.githubusercontent.com/biswal-prem-5677/Vani-VoiceAgent/main/assets/banner.svg" alt="VaniVoice AI" width="100%"/></p>
+
 # VaniVoice AI — Multilingual Multi-Tenant Voice Agent
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
