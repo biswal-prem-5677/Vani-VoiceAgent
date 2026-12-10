@@ -92,7 +92,7 @@ export async function startFakeGemini(
         res.end(JSON.stringify({ error: { code: 404, message: 'not found', status: 'NOT_FOUND' } }));
         return;
       }
-      let body: any = {};
+      let body: any;
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       } catch {
