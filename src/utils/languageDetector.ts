@@ -57,8 +57,19 @@ const ODIA_ROMAN_KEYWORDS = [
 const HINDI_ROMAN_KEYWORDS = [
   'namaste', 'namaskaar', 'mujhe', 'aap', 'kripya', 'karo', 'karna', 'chahiye',
   'batao', 'bataiye', 'hai', 'hain', 'kaise', 'kab', 'kyun', 'kya', 'nahi',
-  'shukriya', 'theek', 'kal', 'aaj', 'subah', 'shaam', 'dophar'
+  'shukriya', 'theek', 'kal', 'aaj', 'subah', 'shaam', 'dophar',
+  'haan', 'haa', 'ji', 'kar', 'dijiye', 'kijiye', 'mera', 'meri', 'naam', 'baat', 'karni', 'mein',
+  'abhi', 'bilkul', 'pakka', 'thik', 'nahin', 'kitna', 'kitni', 'khulta', 'khulti', 'paise', 'insaan',
+  'chahta', 'chahti', 'dard', 'baje', 'ke', 'saath', 'ka', 'ki', 'liye', 'aur', 'lekin',
 ];
+
+// Common English function words. A short, neutral reply with none of these ("ok", "yes", a name or a number) says
+// nothing about language, so it must not flip an ongoing Hindi/Odia/Bengali/Hinglish call back to English.
+const ENGLISH_MARKERS = new Set([
+  'the', 'is', 'are', 'was', 'were', 'what', 'when', 'where', 'how', 'why', 'who', 'which', 'i', 'my', 'me', 'we', 'you', 'your',
+  'can', 'could', 'would', 'should', 'do', 'does', 'did', 'have', 'has', 'want', 'need', 'please', 'to', 'for', 'with', 'about',
+  'this', 'that', 'it', 'and', 'or', 'a', 'an', 'of', 'in', 'on', 'at', 'am', 'be', 'will', 'tell', 'book', 'talk',
+]);
 
 const BENGALI_ROMAN_KEYWORDS = [
   'kemon', 'achhen', 'dorkar', 'bolun', 'kichhu', 'amake', 'apni', 'ami',
@@ -166,14 +177,30 @@ export function detectLanguage(text: string, currentContextLanguage?: SupportedL
         reason: `Detected code-switching (${hindiMatches} Hindi tokens + ${englishCount} English tokens)`,
       };
     } else {
-      const isSwitched = currentContextLanguage !== undefined && currentContextLanguage !== 'hi';
+      // Hindi typed or transcribed in Roman script: answer in Roman script too (Hinglish), never in Devanagari.
+      const isSwitched = currentContextLanguage !== undefined && currentContextLanguage !== 'hinglish';
       return {
-        detected: 'hi',
+        detected: 'hinglish',
         confidence: 0.85,
         switched: isSwitched,
-        reason: `Matched Romanized Hindi vocabulary`,
+        reason: `Matched Romanized Hindi vocabulary (kept in Roman script)`,
       };
     }
+  }
+
+  // Short neutral reply ("ok", "yes", a name, a number): keep the language the call is already in.
+  if (
+    currentContextLanguage !== undefined &&
+    currentContextLanguage !== 'en' &&
+    tokens.length <= 3 &&
+    !tokens.some(token => ENGLISH_MARKERS.has(token))
+  ) {
+    return {
+      detected: currentContextLanguage,
+      confidence: 0.6,
+      switched: false,
+      reason: 'Short neutral reply, retained context language',
+    };
   }
 
   // Default to English

@@ -22,6 +22,7 @@ VaniVoice AI is a full-stack multilingual, multi-tenant voice agent platform sup
 | [Reference Scenario: Kalinga Care Clinic](docs/CASE_STUDY_KALINGA_CLINIC.md) | A simulated clinic deployment: design, target KPIs, data-protection boundary, & rollout/rollback checklist (not a live pilot) |
 | [New Tenant in 30 Minutes](docs/NEW_TENANT_PLAYBOOK.md) | FDE onboarding playbook: tenant cloning, webhook HMAC signing, `.ics` export, and smoke checks |
 | [Privacy, Consent & Safety](docs/PRIVACY_AND_SAFETY.md) | Tenant-aware 112 emergency fast-path, SSRF-guarded webhooks, 30d/90d expiry, & atomic session deletion |
+| [Multilingual Design](docs/MULTILINGUAL.md) | How five languages are handled, what is tested, and what still needs native review |
 | [Known Limitations](docs/KNOWN_LIMITATIONS.md) | What is not implemented or still weak: real-time voice, real integrations, doctor schedules, model-based safety layer. Read before relying on it |
 | [Deployment & Operations](docs/DEPLOYMENT.md) | Multi-stage `Dockerfile`, `.dockerignore`, SQLite `VACUUM INTO` backup/restore CLI, mandatory secrets, & Ubuntu + Windows CI |
 

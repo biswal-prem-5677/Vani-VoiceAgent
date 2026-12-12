@@ -112,3 +112,15 @@ Authenticated diagnostics endpoint returning SQLite table counts (`tenantsCount`
 ### `POST /api/support/ticket`, `GET /api/support/tickets` & `PATCH /api/support/tickets/:id`
 - `POST /api/support/ticket`: Validates `{ name, email, subject?, message, tenantId? }` and persists a `VANI-XXXXXXXX` ticket (`201 Created`) with a `90`-day `expires_at` timestamp (bound to `session_id` when authenticated so caller session deletion removes it).
 - `GET /api/support/tickets` *(Admin scoped)* & `PATCH /api/support/tickets/:id` *(Admin scoped)*: Lists SQL-scoped support tickets and updates status (`'open' | 'in_progress' | 'resolved'`). Global untagged support tickets require `super_admin`.
+
+
+## Model errors on `POST /api/turn`
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| 504 | `MODEL_TIMEOUT` | The model did not answer within `TURN_DEADLINE_MS`. Retryable. |
+| 429 | `RESOURCE_EXHAUSTED` | Model quota exhausted. |
+| 403 | `API_KEY_INVALID` | The Gemini key was rejected (not retried on the fallback model). |
+| 502 | `UPSTREAM_AI_ERROR` / `EMPTY_MODEL_RESPONSE` | Other upstream failure or an empty answer. |
+
+Upstream error text is never returned to callers.

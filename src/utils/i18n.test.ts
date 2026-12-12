@@ -246,3 +246,17 @@ test('Confirmation: affirmations confirm and negations never do, across scripts'
   for (const yes of ['yes confirm', 'haan kar do', 'thik hai', 'हाँ, कर दीजिए', 'ठीक है', 'ହଁ', 'ଠିକ୍ ଅଛି', 'হ্যাঁ, করুন', 'ঠিক আছে']) assert.strictEqual(evaluateUserConfirmation(yes), true, yes);
   for (const no of ['haan nahi', 'हाँ पर अभी नहीं', 'नहीं, कैंसिल करो', 'ହଁ କିନ୍ତୁ ନାହିଁ', 'ନା', 'হ্যাঁ কিন্তু না', 'না, বাতিল করুন', 'ok what are the fees?', 'हाँ फीस कितनी है']) assert.strictEqual(evaluateUserConfirmation(no), false, no);
 });
+
+test('Language detection: short neutral replies keep the call language; real English switches back; Roman-script Hindi stays Roman', () => {
+  const sticky: [SupportedLanguage, string][] = [
+    ['hinglish', 'haan kar do'], ['hinglish', 'ok'], ['hinglish', 'yes'], ['hinglish', 'Asha Rout'], ['hi', 'ok'], ['hi', '10'],
+    ['or', 'yes'], ['or', 'ok thanks'], ['bn', 'ok'], ['bn', 'Ravi'],
+  ];
+  for (const [context, text] of sticky) {
+    assert.strictEqual(detectLanguage(text, context).detected, context, `"${text}" must keep ${context}`);
+  }
+  assert.strictEqual(detectLanguage('What are the consultation fees?', 'hi').detected, 'en', 'a real English question switches back to English');
+  assert.strictEqual(detectLanguage('I want to talk to a human', 'hinglish').detected, 'en');
+  assert.strictEqual(detectLanguage('namaste kaise ho', 'en').detected, 'hinglish', 'Romanised Hindi must be answered in Roman script, not Devanagari');
+  assert.strictEqual(detectLanguage('yes', 'en').detected, 'en');
+});

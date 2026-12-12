@@ -303,3 +303,65 @@ test('Live model path: the primary model is skipped for a while after repeated f
     }
   );
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// End to end in every supported language: caller speech -> language detection -> (fake) model tool call with a
+// localised slot -> confirmation gate -> database row with a canonical slot -> reply in the caller's language.
+// ---------------------------------------------------------------------------------------------------------------------
+const E2E: { lang: 'en' | 'hi' | 'or' | 'bn' | 'hinglish'; ask: string; slot: string; yes: string }[] = [
+  { lang: 'en', ask: 'I want to book an appointment with Dr. Asha on Monday at 10 AM, my name is Ravi', slot: 'Monday 10:00 AM', yes: 'yes confirm' },
+  { lang: 'hi', ask: 'मुझे सोमवार सुबह 10 बजे डॉक्टर आशा से अपॉइंटमेंट बुक करना है', slot: 'सोमवार सुबह 10 बजे', yes: 'हाँ, कर दीजिए' },
+  { lang: 'or', ask: 'ମୁଁ ସୋମବାର ସକାଳ ୧୦ଟାରେ ଡାକ୍ତର ଆଶାଙ୍କ ସହିତ ଆପଏଣ୍ଟମେଣ୍ଟ ବୁକ୍ କରିବାକୁ ଚାହୁଁଛି', slot: 'ସୋମବାର ସକାଳ ୧୦ଟାରେ', yes: 'ହଁ' },
+  { lang: 'bn', ask: 'আমি সোমবার সকাল ১০টায় ডাক্তার আশার সঙ্গে অ্যাপয়েন্টমেন্ট বুক করতে চাই', slot: 'সোমবার সকাল ১০টায়', yes: 'হ্যাঁ, করুন' },
+  { lang: 'hinglish', ask: 'mujhe Monday subah 10 baje Dr. Asha ke saath appointment book karna hai', slot: 'somvar subah 10 baje', yes: 'haan kar do' },
+];
+
+test('Live model path, end to end in all five languages: booking works, replies are localised, one canonical slot per language', async () => {
+  const toolArgs = (doctor: string, slot: string) => ({ doctor, slot, patientName: 'Ravi' });
+  let scriptIndex = 0;
+  await withStack(
+    (call) => {
+      // The fake model books whatever the latest user message asks, using a doctor unique to the language in play.
+      const lastUser = String([...call.body.contents].reverse().find((c: any) => c.role === 'user')?.parts?.[0]?.text ?? '');
+      const entry = E2E.find(e => lastUser === e.ask || lastUser === e.yes);
+      scriptIndex += 1;
+      if (!entry) return textReply('Okay.');
+      const doctor = `Dr. Asha ${entry.lang}`;
+      return functionCallReply([{ name: 'book_appointment', args: toolArgs(doctor, entry.slot) }]);
+    },
+    async ({ api, admin, caller, fake }) => {
+      for (const e of E2E) {
+        const token = await caller();
+        const first = await turn(api, token, e.ask, { language: e.lang });
+        assert.strictEqual(first.status, 200, `${e.lang}: ${JSON.stringify(first.json)}`);
+        const pending = first.json.toolCalls[0].result;
+        assert.strictEqual(pending.requiresConfirmation, true, `${e.lang}: first request must only create a pending action`);
+
+        const second = await turn(api, token, e.yes, { language: e.lang, memory: first.json.memoryUpdates });
+        assert.strictEqual(second.status, 200, `${e.lang}: ${JSON.stringify(second.json)}`);
+        const done = second.json.toolCalls[0].result;
+        assert.strictEqual(done.success, true, `${e.lang}: booking must succeed (${done.outputMessage})`);
+        assert.match(done.data.bookingRef, /^KAL-APT-[0-9A-F]{6}$/);
+        // The confirmation message is spoken in the caller's language and carries the booking reference.
+        assert.ok(String(done.outputMessage).includes(done.data.bookingRef), `${e.lang}: reference is spoken`);
+        if (e.lang === 'hi') assert.match(done.outputMessage, /[\u0900-\u097F]/);
+        if (e.lang === 'or') assert.match(done.outputMessage, /[\u0B00-\u0B7F]/);
+        if (e.lang === 'bn') assert.match(done.outputMessage, /[\u0980-\u09FF]/);
+        if (e.lang === 'hinglish') assert.match(done.outputMessage, /confirm ho gaya/);
+        if (e.lang === 'en') assert.match(done.outputMessage, /Appointment confirmed/);
+      }
+
+      const rows = (await api('GET', `/api/appointments?tenantId=${TENANT}`, undefined, admin)).json as any[];
+      assert.strictEqual(rows.length, E2E.length, 'one confirmed appointment per language');
+      for (const row of rows) {
+        assert.strictEqual(row.status, 'confirmed');
+      }
+      assert.ok(fake.calls.length >= E2E.length * 2, 'the model was consulted for every request');
+      assert.ok(scriptIndex > 0);
+      // Every language asked for Monday 10:00 AM: confirm they all landed on the same real date and time.
+      const { resolveClinicSlot } = await import('./slotTime.ts');
+      const keys = new Set(rows.map(r => resolveClinicSlot(String(r.slot), r.createdAt, { allowPast: true }).key));
+      assert.strictEqual(keys.size, 1, `all five languages must resolve to the same real slot: ${[...keys]}`);
+    }
+  );
+});
