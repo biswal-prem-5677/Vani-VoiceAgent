@@ -1,4 +1,6 @@
 import type { SupportedLanguage, TenantConfig, CallTurn, LatencyBreakdown } from '../types/index.ts';
+import { extractSlotHints } from './slotTime.ts';
+import { t } from './i18n.ts';
 import { detectLanguage } from './languageDetector.ts';
 import { searchKnowledgeBase, RELEVANCE_THRESHOLD } from './ragEngine.ts';
 import { executeTenantTool } from './tools.ts';
@@ -50,51 +52,25 @@ export function extractEntitiesFromInput(text: string, currentMemory: Record<str
   const lower = text.toLowerCase();
 
   // Doctor match with word boundaries and script checks
-  if (/\b(?:dr\.?\s*)?jena\b/i.test(lower) || /ଜେନା/.test(text) || /जेना/.test(text)) {
+  if (/\b(?:dr\.?\s*)?jena\b/i.test(lower) || /ଜେନା/.test(text) || /जेना/.test(text) || /জেনা/.test(text)) {
     updated.doctor = 'Dr. Jena (Cardiology)';
-  } else if (/\b(?:dr\.?\s*)?mohapatra\b/i.test(lower) || /ମହାପାତ୍ର/.test(text) || /महापात्रा/.test(text)) {
+  } else if (/\b(?:dr\.?\s*)?mohapatra\b/i.test(lower) || /ମହାପାତ୍ର/.test(text) || /महापात्रा/.test(text) || /মহাপাত্র/.test(text)) {
     updated.doctor = 'Dr. Mohapatra (General Medicine)';
-  } else if (/\b(?:dr\.?\s*)?mishra\b/i.test(lower) || /ମିଶ୍ର/.test(text) || /मिश्रा/.test(text)) {
+  } else if (/\b(?:dr\.?\s*)?mishra\b/i.test(lower) || /ମିଶ୍ର/.test(text) || /मिश्रा/.test(text) || /মিশ্র/.test(text)) {
     updated.doctor = 'Dr. Mishra (Pediatrics)';
   }
 
-  // Day match - whole-word regex to avoid 'kal' inside 'kalinga'
-  const isTomorrow = /\b(?:tomorrow|kali|aaukaali)\b/i.test(lower) ||
-    (/\bkal\b/i.test(lower) && !/\bkalinga\b/i.test(lower)) ||
-    /କାଲି/.test(text) ||
-    /कल/.test(text);
-
-  const isToday = /\b(?:today|aaji)\b/i.test(lower) ||
-    (/\baaj\b/i.test(lower) && !/\baajkal\b/i.test(lower)) ||
-    /ଆଜି/.test(text) ||
-    /आज/.test(text);
-
-  const weekdayMatch = lower.match(/\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|sanibar)\b/i);
-
-  if (isTomorrow) {
-    updated.day = 'Tomorrow';
-  } else if (isToday) {
-    updated.day = 'Today';
-  } else if (weekdayMatch) {
-    const w = weekdayMatch[1].toLowerCase();
-    updated.day = w === 'sanibar' ? 'Saturday' : w.charAt(0).toUpperCase() + w.slice(1);
-  } else if (/ଶନିବାର/.test(text) || /शनिवार/.test(text)) {
-    updated.day = 'Saturday';
-  }
-
-  // Explicit clinic slot or Morning / Evening match
-  const explicitSlotMatch = text.match(/\b(10:00\s*AM|11:30\s*AM|0?4:00\s*PM|0?5:30\s*PM)\b/i);
-  if (explicitSlotMatch) {
-    const raw = explicitSlotMatch[1].toUpperCase().replace(/\s+/g, ' ');
-    updated.timeSlot = raw === '4:00 PM' ? '04:00 PM' : raw === '5:30 PM' ? '05:30 PM' : raw;
-  } else if (/\b(?:morning|subah|sakale)\b/i.test(lower) || /ସକାଳ/.test(text) || /सुबह/.test(text)) {
-    updated.timeSlot = '10:00 AM';
-  } else if (/\b(?:evening|shaam|sandhya)\b/i.test(lower) || /ସନ୍ଧ୍ୟା/.test(text) || /शाम/.test(text)) {
-    updated.timeSlot = '05:30 PM';
-  }
+  // Day and time come from the shared multilingual slot parser (English, Hinglish, Hindi, Odia, Bengali; Indic digits).
+  const slotHints = extractSlotHints(text);
+  if (slotHints.day) updated.day = slotHints.day;
+  if (slotHints.time) updated.timeSlot = slotHints.time;
 
   // Patient / Caller Name
-  const nameMatch = text.match(/(?:(?:my\s+)?name\s+is|naam\s+hai|naa\s+moro|moro\s+naa|ମୋ\s+ନାଁ|ମୋ\s+ନାମ|नाम\s+है|নাম\s+হলো|নাম)\s+([\p{L}\p{M}]+)/iu);
+  const nameMatch =
+    text.match(/(?:(?:my\s+)?name\s+is|naam\s+hai|naa\s+moro|moro\s+naa|ମୋ\s+ନାଁ|ମୋ\s+ନାମ|नाम\s+है|নাম\s+হলো|নাম)\s+([\p{L}\p{M}]+)/iu) ||
+    // "mera naam Asha hai" / "मेरा नाम आशा है": the name comes before the verb
+    text.match(/(?:mera\s+)?naam\s+([\p{L}]+)\s+hai/iu) ||
+    text.match(/(?:मेरा\s+)?नाम\s+([\p{L}\p{M}]+)\s+है/u);
   if (nameMatch && nameMatch[1]) {
     updated.patientName = nameMatch[1].trim();
   }
@@ -198,9 +174,15 @@ export function processTurn(input: ProcessTurnInput): ProcessTurnOutput {
     const isBookingIntent =
       !isFeeOrPolicyQuery && (
         /\b(?:book|booking|appointment|consult|slot)\b/i.test(lowerInput) ||
-        /ଆପଏଣ୍ଟମେଣ୍ଟ|ଦେଖା\b|ବୁକ୍|ସ୍ଲଟ/.test(userInput) ||
-        /अपॉइंटमेंट|बुक|दिखाना|मुलाकात/.test(userInput)
+        /ଆପଏଣ୍ଟମେଣ୍ଟ|ଦେଖା\b|ବୁକ୍|ବୁକିଂ|ସ୍ଲଟ/.test(userInput) ||
+        /अपॉइंटमेंट|अपॉइन्टमेंट|बुक|दिखाना|मुलाकात/.test(userInput) ||
+        /অ্যাপয়েন্টমেন্ট|অ্যাপয়ন্টমেন্ট|বুক|সিরিয়াল/.test(userInput)
       );
+
+    // "When does the clinic open?" is a knowledge question about clinic hours, not a doctor slot lookup.
+    const isOpenCloseQuery =
+      /\b(?:open|opens|opening|close|closes|closing|closed|khulta|khulti|khulte|khula|band)\b/i.test(lowerInput) ||
+      /खुलता|खुलती|खुलते|खुला|बंद|ଖୋଲେ|ଖୋଲା|ବନ୍ଦ|খোলে|খোলা|বন্ধ/.test(userInput);
 
     if (isBookingIntent || (callMemory.pendingBooking && isConfirmation)) {
       detectedIntent = 'book_appointment';
@@ -218,10 +200,11 @@ export function processTurn(input: ProcessTurnInput): ProcessTurnOutput {
       };
       fillerUsed = getNaturalFiller(tenant, activeLang);
     } else if (
-      /\b(?:timing|timings|hours|schedule|opd)\b/i.test(lowerInput) ||
-      /ସମୟ|ସ୍ଲଟ|ଖୋଲା|ବନ୍ଦ/.test(userInput) ||
-      /समय|घंटे|खुला/.test(userInput) ||
-      /সময়|কখন|বসেন|সময়সূচি/.test(userInput)
+      !isOpenCloseQuery &&
+      (/\b(?:timing|timings|hours|schedule|opd)\b/i.test(lowerInput) ||
+        /ସମୟ|ସ୍ଲଟ/.test(userInput) ||
+        /समय|घंटे/.test(userInput) ||
+        /সময়|বসেন|সময়সূচি/.test(userInput))
     ) {
       detectedIntent = 'check_slots';
       toolToInvoke = 'check_slot_availability';
@@ -320,58 +303,14 @@ export function processTurn(input: ProcessTurnInput): ProcessTurnOutput {
     spokenReply = toolResult.outputMessage;
   } else if (matchedChunk && matchedChunk.score >= RELEVANCE_THRESHOLD) {
     // Return complete sentence excerpt from relevant knowledge document
-    const excerpt = matchedChunk.excerpt || matchedChunk.chunk.content;
-    if (activeLang === 'or') {
-      spokenReply = `ଆମ ନିୟମ ଓ ତଥ୍ୟ ଅନୁସାରେ: ${excerpt}। ଆଉ କିଛି ସୂଚନା ଦରକାର କି?`;
-    } else if (activeLang === 'hi') {
-      spokenReply = `हमारे नियमों के अनुसार: ${excerpt}। क्या आप कुछ और जानना चाहते हैं?`;
-    } else if (activeLang === 'hinglish') {
-      spokenReply = `As per our policy: ${excerpt}. Would you like more details on this?`;
-    } else {
-      spokenReply = `According to our policy: ${excerpt}. Can I assist you with anything else?`;
-    }
+    const excerpt = (matchedChunk.excerpt || matchedChunk.chunk.content).trim().replace(/[.।!?\s]+$/u, '');
+    spokenReply = t('kb.answer', activeLang, { excerpt });
   } else {
-    // Honest Fallback - Tenant Specific, No Confident Hallucination
-    const fallbackMessages: Record<string, Record<SupportedLanguage, string>> = {
-      clinic: {
-        or: 'ଦୟାକରି କ୍ଷମା କରିବେ, ଏହି ନିର୍ଦ୍ଦିଷ୍ଟ ବିଷୟରେ ମୋ ପାଖରେ ସଠିକ୍ ଡକ୍ୟୁମେଣ୍ଟ ତଥ୍ୟ ନାହିଁ। ଆପଣ କଣ ଡାକ୍ତରଙ୍କ ସମୟ ସମ୍ପର୍କରେ ପଚାରିବାକୁ ଚାହାଁନ୍ତି ନା ରିସେପ୍ସନିଷ୍ଟଙ୍କ ସହ କଥା ହେବେ?',
-        hi: 'माफ़ कीजिए, इस विषय में मेरे पास सटीक जानकारी उपलब्ध नहीं है। क्या आप डॉक्टर के समय की जानकारी चाहते हैं या स्टाफ से संपर्क करना चाहेंगे?',
-        hinglish: 'I am sorry, I do not have verified documents on that query. Would you like to check doctor timings or connect with clinic staff?',
-        bn: 'দুঃখিত, এই বিষয়ে আমার কাছে পর্যাপ্ত তথ্য নেই। আপনি কি ডাক্তারের সময়সূচি জানতে চান নাকি রিসেপশনে কথা বলবেন?',
-        en: 'I apologize, but I do not have documented information on that topic in our records. Would you like to check doctor timings or connect with our reception staff?',
-      },
-      logistics: {
-        or: 'କ୍ଷମା କରିବେ, ମୁଁ ଏହା ଖୋଜି ପାରିଲି ନାହିଁ। ଦୟାକରି ଆପଣଙ୍କ ଟ୍ରାକିଂ ନମ୍ବର କୁହନ୍ତୁ କିମ୍ବା କଷ୍ଟମର କେୟାର ସହିତ ସଂଯୋଗ କରିବାକୁ କୁହନ୍ତୁ।',
-        hi: 'माफ़ कीजिए, इसका विवरण रिकॉर्ड में नहीं मिला। कृपया अपना ट्रैकिंग नंबर बताएं या सहायता अधिकारी से बात करें।',
-        hinglish: 'Sorry, I could not find records for that. Please share your tracking ID or let me know to connect with our support desk.',
-        bn: 'দুঃখিত, তথ্য পাওয়া যায়নি। অনুগ্রহ করে আপনার ট্র্যাকিং নম্বর জানান।',
-        en: 'I could not find matching records for that request. Please provide your tracking number or ask for human support.',
-      },
-      coaching: {
-        or: 'ଏହି ବିଷୟରେ ଆମ ପାଖରେ ସୂଚନା ନାହିଁ। ଆପଣ କଣ ଜେଇଇ ବା ନିଟ୍ ବ୍ୟାଚ୍ ତାରିଖ ଜାଣିବାକୁ ଚାହାଁନ୍ତି?',
-        hi: 'माफ़ कीजिए, यह विवरण उपलब्ध नहीं है। क्या आप जेईई या नीट बैच के बारे में जानना चाहते हैं?',
-        hinglish: 'I do not have details on that in our records. Would you like to inquire about JEE or NEET batch schedules?',
-        bn: 'এই তথ্যটি উপলব্ধ নেই। আপনি কি পরীক্ষার ব্যাচ সম্পর্কে জানতে চান?',
-        en: 'I do not have verified details on that in our academy records. Would you like to ask about JEE or NEET batch timings?',
-      },
-      university: {
-        or: 'ଏହି ସୂଚନା ଆମ ଆଡମିଶନ ରେକର୍ଡରେ ନାହିଁ। ଆପଣ କଣ କଟଅଫ୍ ବା ବ୍ରାଞ୍ଚ ସିଟ୍ ବିଷୟରେ ଜାଣିବାକୁ ଚାହାଁନ୍ତି?',
-        hi: 'यह जानकारी हमारे दाखिला रिकॉर्ड में नहीं मिली। क्या आप कटऑफ या सीटों के बारे में पूछना चाहते हैं?',
-        hinglish: 'I do not have records on that. Would you like to check entrance cutoffs or branch seat availability?',
-        bn: 'এই তথ্যটি নথিতে পাওয়া যায়নি। আপনি কি কাটঅফ সম্পর্কে জানতে চান?',
-        en: 'I do not have documented data on that in our admissions guide. Would you like to check cutoff ranks or branch details?',
-      },
-      custom: {
-        or: 'ମୋ ପାଖରେ ଏହି ସୂଚନା ଉପଲବ୍ଧ ନାହିଁ। ମୁଁ ଆମ ଅଧିକାରୀଙ୍କ ସହିତ ସଂଯୋଗ କରିଦେବି କି?',
-        hi: 'मेरे पास इस बारे में जानकारी नहीं है। क्या मैं आपकी बात हमारे अधिकारी से करा दूँ?',
-        hinglish: 'I do not have that information in my documents. Shall I connect you with an officer?',
-        bn: 'এই তথ্য আমার কাছে নেই। আমি কি কোনো কর্মকর্তার সাথে যোগাযোগ করিয়ে দেব?',
-        en: 'I do not have documented information on that topic. Would you like me to request a human staff transfer?',
-      },
-    };
-
-    const catFallback = fallbackMessages[tenant.category] || fallbackMessages.custom;
-    spokenReply = catFallback[activeLang] || catFallback.en;
+    // Honest fallback: tenant-specific, never a confident guess.
+    const fallbackId = (['clinic', 'logistics', 'coaching', 'university'] as const).includes(tenant.category as any)
+      ? (`fallback.${tenant.category}` as const)
+      : ('fallback.custom' as const);
+    spokenReply = t(fallbackId, activeLang);
   }
 
   // Calculate actual execution times

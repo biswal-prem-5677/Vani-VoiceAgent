@@ -108,14 +108,36 @@ const HUMAN_ESCALATION_NEGATION_REGEX =
 const HUMAN_ESCALATION_NON_ESCALATION_REGEX =
   /\b(?:are\s+you\s+(?:a\s+)?human|human\s+resources|hr\s+department|student\s+of\s+humanities)\b/i;
 
-const HUMAN_ESCALATION_INDIC_TOKENS = [
-  'କଥା ହେବି', 'ମ୍ୟାନେଜର', 'ଅଧିକାରୀ', 'ବରିଷ୍ଠ', 'ରାଗ',
-  'बात कराओ', 'इंसान से बात', 'अधिकारी से बात', 'मैनेजर से बात', 'गुस्सा',
-  'মানুষের সাথে কথা', 'কথা বলতে চাই', 'ম্যানেজার',
+// "Talk to a person" in every supported script/register. A role word alone ("manager", "अधिकारी") is not a request:
+// it must appear with a talk/connect word, so "who is the manager?" never escalates.
+const HUMAN_ESCALATION_INDIC_PATTERNS: RegExp[] = [
+  // Hindi
+  /(?:इंसान|व्यक्ति|आदमी|स्टाफ|एजेंट|मैनेजर|अधिकारी|कर्मचारी)[^\n]{0,20}(?:बात|चर्चा)|असली\s*(?:इंसान|व्यक्ति)|बात\s*कराओ|बात\s*करवाओ/,
+  // Odia
+  /(?:ମଣିଷ|ବ୍ୟକ୍ତି|ଷ୍ଟାଫ୍|ମ୍ୟାନେଜର|ଅଧିକାରୀ|ଏଜେଣ୍ଟ|କର୍ମଚାରୀ)[^\n]{0,24}(?:କଥା|ଆଲୋଚନା)|କଥା\s*ହେବି/,
+  // Bengali
+  /(?:মানুষ|ব্যক্তি|স্টাফ|এজেন্ট|ম্যানেজার|কর্মকর্তা|কর্মী)[^\n]{0,24}(?:কথা|আলোচনা)/,
+  // Hinglish (Roman script)
+  /\b(?:insaan|insan|aadmi|vyakti|human|agent|staff|manager|supervisor|officer|representative|kisi)\b[^\n]{0,24}\b(?:se|ke\s+saath)\s+(?:baat|bat)\b/i,
+  // Sentiment words that signal frustration
+  /ରାଗ|রাগ|गुस्सा/,
 ];
 
-function stripNegatedSymptoms(text: string): string {
+// Past-history mentions in Hindi, Odia, Bengali and Hinglish ("पिछले साल ... आया था"). A clause is ignored only when it
+// carries BOTH a past-time marker and a past-tense verb, so "दर्द है जो पिछले साल से ..." (still hurting) is never dropped.
+const HISTORICAL_TIME_REGEX =
+  /पिछले\s*(?:साल|महीने|हफ्ते)|(?:साल|महीने|हफ्ते)\s*पहले|ଗତ\s*(?:ବର୍ଷ|ମାସ|ସପ୍ତାହ)|(?:ବର୍ଷ|ମାସ)\s*ପୂର୍ବେ|গত\s*(?:বছর|মাস|সপ্তাহ)|(?:বছর|মাস)\s*আগে|\b(?:pichh?le\s+(?:saal|mahine|hafte)|(?:saal|mahine|hafte)\s+pehle)\b/i;
+const HISTORICAL_PAST_VERB_REGEX = /था|थी|थे|ଥିଲା|ଥିଲେ|ଥିଲି|ছিল|ছিলেন|হয়েছিল|\b(?:tha|thi|the)\b/i;
+
+function stripHistoricalClauses(text: string): string {
   return text
+    .split(/(?<=[,.;।?!])\s*/u)
+    .filter(clause => !(HISTORICAL_TIME_REGEX.test(clause) && HISTORICAL_PAST_VERB_REGEX.test(clause)))
+    .join(' ');
+}
+
+function stripNegatedSymptoms(text: string): string {
+  return stripHistoricalClauses(text)
     .replace(INFORMATIONAL_EMERGENCY_PHRASES_REGEX, ' ')
     .replace(HISTORICAL_MENTION_REGEX, ' ')
     .replace(ENGLISH_NEGATED_SYMPTOM_REGEX, ' ')
@@ -244,7 +266,7 @@ export function checkHumanEscalationRequest(text: string): boolean {
   if (HUMAN_ESCALATION_EXPLICIT_REGEX.test(clean)) {
     return true;
   }
-  return HUMAN_ESCALATION_INDIC_TOKENS.some(token => clean.includes(token));
+  return HUMAN_ESCALATION_INDIC_PATTERNS.some(pattern => pattern.test(clean));
 }
 
 export const AI_DISCLOSURE_NOTICE =
