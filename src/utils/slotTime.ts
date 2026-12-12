@@ -1,10 +1,10 @@
 /**
  * Single source of truth for clinic appointment slots.
  *
- * Callers (and the model) describe slots in free text: "Tomorrow 10:00 AM",
- * "Wednesday 10:00 AM", "10 am". All of those can mean the same real moment, so
- * the database must never compare the raw text. Everything is resolved here to a
- * canonical IST key (`YYYY-MM-DD HH:mm`) which is what the unique index uses.
+ * Callers (and the model) describe slots in free text: "Tomorrow 10:00 AM", "Wednesday 10:00 AM", "10 am",
+ * "सोमवार सुबह 10 बजे", "ସୋମବାର ସକାଳ ୧୦ଟାରେ", "সোমবার সকাল ১০টায়", "kal subah 10 baje". All of those can mean the same
+ * real moment, so the database must never compare the raw text. Everything is resolved here to a canonical IST key
+ * (`YYYY-MM-DD HH:mm`) which is what the unique index uses.
  *
  * The clinic runs on IST (UTC+05:30). OPD runs Monday-Saturday.
  */
@@ -20,13 +20,76 @@ export const CLINIC_SLOT_TIMES: readonly { label: string; hour: number; minute: 
 ];
 
 const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const;
-const FILLER_WORDS = new Set(['at', 'on', 'for', 'the', 'morning', 'evening']);
+type DayName = 'today' | 'tomorrow' | (typeof WEEKDAYS)[number];
 
-const TIME_RE = /(?<![\d:])(10(?::00)?\s*am|11:30\s*am|0?4(?::00)?\s*pm|0?5:30\s*pm)(?![\d:])/i;
+/**
+ * Day words in the supported languages (English, Hinglish, Hindi, Odia, Bengali) mapped to a canonical day.
+ * "kal" can mean yesterday or tomorrow in Hindi; for booking it always means tomorrow.
+ * Latin-script words must match exactly; Indic-script words also match with a case suffix attached
+ * (for example Odia "ସୋମବାରରେ" = "on Monday").
+ */
+const DAY_LEXICON: Record<string, DayName> = {
+  today: 'today', aaj: 'today', aaji: 'today', 'आज': 'today', 'ଆଜି': 'today', 'আজ': 'today',
+  tomorrow: 'tomorrow', kal: 'tomorrow', kali: 'tomorrow', 'कल': 'tomorrow', 'କାଲି': 'tomorrow', 'কাল': 'tomorrow',
+  monday: 'monday', somvar: 'monday', somwar: 'monday', 'सोमवार': 'monday', 'ସୋମବାର': 'monday', 'সোমবার': 'monday',
+  tuesday: 'tuesday', mangalvar: 'tuesday', mangalwar: 'tuesday', 'मंगलवार': 'tuesday', 'ମଙ୍ଗଳବାର': 'tuesday', 'মঙ্গলবার': 'tuesday',
+  wednesday: 'wednesday', budhvar: 'wednesday', budhwar: 'wednesday', 'बुधवार': 'wednesday', 'ବୁଧବାର': 'wednesday', 'বুধবার': 'wednesday',
+  thursday: 'thursday', guruvar: 'thursday', brihaspativar: 'thursday', vrihaspativar: 'thursday', 'गुरुवार': 'thursday', 'बृहस्पतिवार': 'thursday', 'ଗୁରୁବାର': 'thursday', 'বৃহস্পতিবার': 'thursday',
+  friday: 'friday', shukravar: 'friday', shukrawar: 'friday', 'शुक्रवार': 'friday', 'ଶୁକ୍ରବାର': 'friday', 'শুক্রবার': 'friday',
+  saturday: 'saturday', shanivar: 'saturday', shaniwar: 'saturday', sanibar: 'saturday', 'शनिवार': 'saturday', 'ଶନିବାର': 'saturday', 'শনিবার': 'saturday',
+  sunday: 'sunday', ravivar: 'sunday', ravivaar: 'sunday', rabibar: 'sunday', 'रविवार': 'sunday', 'ରବିବାର': 'sunday', 'রবিবার': 'sunday',
+};
+
+const MORNING_WORDS = new Set(['morning', 'subah', 'subha', 'सुबह', 'ସକାଳ', 'সকাল', 'am', 'a.m', 'a.m.']);
+const EVENING_WORDS = new Set([
+  'evening', 'afternoon', 'shaam', 'sham', 'dopahar', 'शाम', 'दोपहर', 'ସନ୍ଧ୍ୟା', 'ଅପରାହ୍ନ', 'সন্ধ্যা', 'বিকেল', 'দুপুর', 'pm', 'p.m', 'p.m.',
+]);
+
+/** Words that may accompany a day or time without adding meaning ("at", "ko", "बजे", "টায়" ...). */
+const FILLER_WORDS = new Set([
+  'at', 'on', 'for', 'the', 'ko', 'par', 'pe', 'ke', 'liye', 'mein', 'me', 'baje', 'bje',
+  'को', 'पर', 'के', 'लिए', 'में', 'बजे', 'ଟା', 'ଟାରେ', 'ଟାୟ', 'ବେଳେ', 'ରେ', 'টা', 'টায়', 'টার', 'এ',
+  ...MORNING_WORDS, ...EVENING_WORDS,
+]);
+
+const TIME_SUFFIX_RE = /^(?:baje|bje|बजे|ଟା|ଟାରେ|ଟାୟ|ଟି|টা|টায়|টার)$/;
+
+function normalizeSpoken(text: string): string {
+  return (text || '')
+    .normalize('NFC')
+    .replace(/[\u0966-\u096F]/g, d => String(d.charCodeAt(0) - 0x0966)) // Devanagari digits
+    .replace(/[\u09E6-\u09EF]/g, d => String(d.charCodeAt(0) - 0x09e6)) // Bengali digits
+    .replace(/[\u0B66-\u0B6F]/g, d => String(d.charCodeAt(0) - 0x0b66)) // Odia digits
+    .toLowerCase();
+}
+
+function isLatin(word: string): boolean {
+  return [...word].every(ch => ch.charCodeAt(0) < 128);
+}
+
+function lookupDay(word: string): DayName | null {
+  if (DAY_LEXICON[word]) return DAY_LEXICON[word];
+  if (!isLatin(word)) {
+    for (const [form, day] of Object.entries(DAY_LEXICON)) {
+      if (!isLatin(form) && form.length >= 3 && word.startsWith(form)) return day;
+    }
+  }
+  return null;
+}
+
+function splitWords(text: string): string[] {
+  return text.split(/[\s,.;:।]+/).filter(Boolean);
+}
+
+export type SlotErrorCode = 'empty' | 'offered_times' | 'unknown_words' | 'multiple_days' | 'sunday' | 'past';
 
 export interface ResolvedClinicSlot {
   valid: boolean;
+  /** English explanation for logs and API consumers. Callers localise using `code` (see `slotErrorMessage`). */
   reason?: string;
+  code?: SlotErrorCode;
+  /** Parameters for the localised message (offered times, the time that already passed). */
+  params?: { times?: string[]; time?: string };
   /** Absolute start time (UTC epoch ms). */
   startMs?: number;
   /** Canonical IST key `YYYY-MM-DD HH:mm`; stable across wording. */
@@ -60,52 +123,101 @@ function toDateIso(ms: number): string {
   return `${p.y}-${pad(p.m + 1)}-${pad(p.d)}`;
 }
 
-function matchOfferedTime(text: string): { hour: number; minute: number; label: string; matched: string } | null {
+const TIME_RE = /(?<![\d:])(10(?::00)?\s*am|11:30\s*am|0?4(?::00)?\s*pm|0?5:30\s*pm)(?![\d:])/i;
+
+interface MatchedTime {
+  hour: number;
+  minute: number;
+  label: string;
+  /** Exact text consumed by the time expression (removed before looking at the remaining words). */
+  matched: string;
+}
+
+function pad12(t: { hour: number; minute: number }): { hour12: number; suffix: 'am' | 'pm' } {
+  return { hour12: t.hour % 12 === 0 ? 12 : t.hour % 12, suffix: t.hour >= 12 ? 'pm' : 'am' };
+}
+
+/** English "10:00 AM" style, strictly one of the offered times. */
+function matchOfferedTimeEnglish(text: string): MatchedTime | null {
   const m = TIME_RE.exec(text);
   if (!m) return null;
   const compact = m[1].toLowerCase().replace(/\s+/g, '');
   const found = CLINIC_SLOT_TIMES.find(t => {
-    const hour12 = t.hour % 12 === 0 ? 12 : t.hour % 12;
-    const suffix = t.hour >= 12 ? 'pm' : 'am';
+    const { hour12, suffix } = pad12(t);
     const full = `${hour12}:${pad(t.minute)}${suffix}`;
     const noMinutes = t.minute === 0 ? `${hour12}${suffix}` : full;
     const padded = `${pad(hour12)}:${pad(t.minute)}${suffix}`;
     return compact === full || compact === noMinutes || compact === padded;
   });
-  if (!found) return null;
-  return { hour: found.hour, minute: found.minute, label: found.label, matched: m[0] };
+  return found ? { hour: found.hour, minute: found.minute, label: found.label, matched: m[0] } : null;
+}
+
+/**
+ * Spoken style in any supported language: "10 baje", "सुबह 10 बजे", "ସକାଳ ୧୦ଟାରେ", "সকাল ১০টায়", "4 pm".
+ * The text is already digit-normalised. With a morning/evening word the hour is interpreted accordingly;
+ * without one, the number must identify exactly one offered time ("10" is 10:00 AM, "4" is 4:00 PM).
+ * Returns `'not_offered'` when a time was clearly given but it is not one of the offered slots.
+ */
+function matchOfferedTimeSpoken(text: string): MatchedTime | 'not_offered' | null {
+  const m = /(?<![\d:.-])(\d{1,2})(?::(\d{2}))?(?![\d:])/.exec(text);
+  if (!m) return null;
+  const hourRaw = Number(m[1]);
+  const minute = m[2] ? Number(m[2]) : 0;
+  if (hourRaw > 23 || minute > 59) return 'not_offered';
+
+  const words = splitWords(text);
+  const meridiem = words.some(w => EVENING_WORDS.has(w)) ? 'pm' : words.some(w => MORNING_WORDS.has(w)) ? 'am' : null;
+  const matches = CLINIC_SLOT_TIMES.filter(t => {
+    if (t.minute !== minute) return false;
+    if (hourRaw >= 13) return t.hour === hourRaw; // 24-hour clock
+    const { hour12, suffix } = pad12(t);
+    if (hour12 !== (hourRaw === 0 ? 12 : hourRaw)) return false;
+    return meridiem ? suffix === meridiem : true;
+  });
+  if (matches.length !== 1) return 'not_offered';
+  return { hour: matches[0].hour, minute: matches[0].minute, label: matches[0].label, matched: m[0] };
 }
 
 /**
  * Resolve free-text slot wording to a real moment.
  * Rules: only offered times are accepted; leftover words are rejected; the day may be
  * Today / Tomorrow / a weekday / omitted (= next occurrence); Sundays and past times are rejected.
+ * Day words, digits and time words in English, Hinglish, Hindi, Odia and Bengali are understood.
  */
 export function resolveClinicSlot(slotText: string, nowMs: number = Date.now(), options: ResolveOptions = {}): ResolvedClinicSlot {
-  const clean = (slotText || '').replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!clean) return { valid: false, reason: 'Appointment slot is empty.' };
+  const clean = normalizeSpoken((slotText || '').replace(/[()]/g, ' ')).replace(/\s+/g, ' ').trim();
+  if (!clean) return { valid: false, code: 'empty', reason: 'Appointment slot is empty.' };
 
   const offered = CLINIC_SLOT_TIMES.map(t => t.label).join(', ');
-  const time = matchOfferedTime(clean);
+  const notOffered = (): ResolvedClinicSlot => ({
+    valid: false,
+    code: 'offered_times',
+    params: { times: CLINIC_SLOT_TIMES.map(t => t.label) },
+    reason: `Slot "${clean}" is outside configured OPD slots (${offered}).`,
+  });
+
+  let time: MatchedTime | null = matchOfferedTimeEnglish(clean);
   if (!time) {
-    return { valid: false, reason: `Slot "${clean}" is outside configured OPD slots (${offered}).` };
+    const spoken = matchOfferedTimeSpoken(clean);
+    if (spoken === null || spoken === 'not_offered') return notOffered();
+    time = spoken;
   }
 
-  const rest = clean
-    .replace(time.matched, ' ')
-    .toLowerCase()
-    .split(/[\s,.;:]+/)
-    .filter(Boolean)
-    .filter(w => !FILLER_WORDS.has(w));
+  const rest = splitWords(clean.replace(time.matched, ' ')).filter(w => !FILLER_WORDS.has(w) && !TIME_SUFFIX_RE.test(w));
 
-  let dayToken: string | null = null;
+  let dayToken: DayName | null = null;
   const unknown: string[] = [];
   for (const word of rest) {
-    if (word === 'today' || word === 'tomorrow' || (WEEKDAYS as readonly string[]).includes(word)) {
+    const day = lookupDay(word);
+    if (day) {
       if (dayToken) {
-        return { valid: false, reason: 'Please give only one day for the appointment (Today, Tomorrow, or Monday-Saturday).' };
+        return {
+          valid: false,
+          code: 'multiple_days',
+          reason: 'Please give only one day for the appointment (Today, Tomorrow, or Monday-Saturday).',
+        };
       }
-      dayToken = word;
+      dayToken = day;
     } else {
       unknown.push(word);
     }
@@ -113,6 +225,8 @@ export function resolveClinicSlot(slotText: string, nowMs: number = Date.now(), 
   if (unknown.length > 0) {
     return {
       valid: false,
+      code: 'unknown_words',
+      params: { times: CLINIC_SLOT_TIMES.map(t => t.label) },
       reason: `Unrecognized slot wording "${unknown.join(' ')}". Choose Today, Tomorrow, or Monday-Saturday with one of the offered times (${offered}).`,
     };
   }
@@ -124,11 +238,16 @@ export function resolveClinicSlot(slotText: string, nowMs: number = Date.now(), 
 
   let offset: number;
   if (dayToken === 'sunday') {
-    return { valid: false, reason: sundayReason };
+    return { valid: false, code: 'sunday', reason: sundayReason };
   } else if (dayToken === 'today') {
     offset = 0;
     if (!options.allowPast && startFor(0) <= nowMs) {
-      return { valid: false, reason: `${time.label} today has already passed. Please choose a later slot or another day.` };
+      return {
+        valid: false,
+        code: 'past',
+        params: { time: time.label },
+        reason: `${time.label} today has already passed. Please choose a later slot or another day.`,
+      };
     }
   } else if (dayToken === 'tomorrow') {
     offset = 1;
@@ -143,7 +262,7 @@ export function resolveClinicSlot(slotText: string, nowMs: number = Date.now(), 
   }
 
   if (dowFor(offset) === 0) {
-    return { valid: false, reason: sundayReason };
+    return { valid: false, code: 'sunday', reason: sundayReason };
   }
 
   const startMs = startFor(offset);
@@ -199,7 +318,7 @@ export function availableSlotLabelsForDate(dateIso: string, bookedKeys: Readonly
 /**
  * Availability for a doctor. With no day, each offered time is checked at its next
  * occurrence (the same rule `resolveClinicSlot` applies when a caller omits the day), so
- * "book 10:00 AM" and "what is free?" always agree. With a day, that IST date is used.
+ * "book 10:00 AM" and "what is free?" always agree. With a day (word or ISO date), that IST date is used.
  * Returns `null` when the requested day is not bookable (for example a Sunday).
  */
 export function availableSlotLabels(dayText: string | undefined, bookedKeys: ReadonlySet<string>, nowMs: number = Date.now()): string[] | null {
@@ -210,7 +329,42 @@ export function availableSlotLabels(dayText: string | undefined, bookedKeys: Rea
       return next.valid && next.key !== undefined && !bookedKeys.has(next.key);
     }).map(t => t.label);
   }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day)) return availableSlotLabelsForDate(day, bookedKeys, nowMs);
   const dateIso = resolveDayToDateIso(day, nowMs);
   if (!dateIso) return null;
   return availableSlotLabelsForDate(dateIso, bookedKeys, nowMs);
+}
+
+/** Loose hints from free speech (any supported language). Used by the offline demo pipeline, never for validation. */
+export function extractSlotHints(text: string): { day?: string; time?: string } {
+  const clean = normalizeSpoken(text);
+  const words = splitWords(clean);
+  const hints: { day?: string; time?: string } = {};
+
+  for (const word of words) {
+    const day = lookupDay(word);
+    if (day) {
+      hints.day = day === 'today' ? 'Today' : day === 'tomorrow' ? 'Tomorrow' : day.charAt(0).toUpperCase() + day.slice(1);
+      break;
+    }
+  }
+
+  const english = matchOfferedTimeEnglish(clean);
+  if (english) {
+    hints.time = english.label;
+    return hints;
+  }
+  // Spoken form needs a marker so stray numbers (order ids, phone numbers) are never read as a time.
+  const markedNumber =
+    /(?<![\d:.-])(\d{1,2})(?::\d{2})?\s*(?:am|pm|baje|bje|बजे|ଟାରେ|ଟାୟ|ଟା|টায়|টার|টা)/.test(clean) ||
+    (/\d/.test(clean) && words.some(w => MORNING_WORDS.has(w) || EVENING_WORDS.has(w)));
+  if (markedNumber) {
+    const spoken = matchOfferedTimeSpoken(clean);
+    if (spoken && spoken !== 'not_offered') hints.time = spoken.label;
+  } else if (words.some(w => MORNING_WORDS.has(w) && w !== 'am' && w !== 'a.m' && w !== 'a.m.')) {
+    hints.time = CLINIC_SLOT_TIMES[0].label;
+  } else if (words.some(w => EVENING_WORDS.has(w) && w !== 'pm' && w !== 'p.m' && w !== 'p.m.')) {
+    hints.time = CLINIC_SLOT_TIMES[CLINIC_SLOT_TIMES.length - 1].label;
+  }
+  return hints;
 }

@@ -41,6 +41,7 @@ import {
   evaluateUserConfirmation,
   RETENTION_POLICY_DAYS,
 } from './src/utils/actionConfirmation.ts';
+import { slotErrorMessage, t } from './src/utils/i18n.ts';
 import {
   availableSlotLabels,
   normalizeDoctorKey,
@@ -1443,7 +1444,9 @@ function executeServerToolWithDurability(params: {
     calledName === 'book_appointment' || calledName === 'reschedule_delivery';
 
   if (!requiresConfirmationGate) {
-    return executeTenantTool(calledName, callArgs, tenant.name, activeLang);
+    return executeTenantTool(calledName, callArgs, tenant.name, activeLang, {
+      demoToolsEnabled: SEED_DEMO_DATA || Boolean(isDemo),
+    });
   }
 
   // Never trust model/client-supplied `confirmed` flag; derive confirmation strictly from user's latest turn
@@ -1547,7 +1550,7 @@ function executeServerToolWithDurability(params: {
           return {
             success: false,
             toolName: calledName,
-            outputMessage: resolvedSlot.reason || 'That appointment slot is not available.',
+            outputMessage: slotErrorMessage(resolvedSlot, activeLang),
             data: { invalidSlot: true, actionId: pendingRow.id },
           };
         }
@@ -1565,8 +1568,8 @@ function executeServerToolWithDurability(params: {
             toolName: calledName,
             outputMessage:
               remaining.length > 0
-                ? `Sorry, ${slot} with ${doctor} is already booked. Open slots that day: ${remaining.join(', ')}.`
-                : `Sorry, ${slot} with ${doctor} is already booked and no open slots remain that day.`,
+                ? t('booking.conflict', activeLang, { slot, doctor, remaining })
+                : t('booking.conflict_none', activeLang, { slot, doctor }),
             data: {
               conflict: true,
               doctor,
@@ -1664,8 +1667,8 @@ function executeServerToolWithDurability(params: {
             toolName: calledName,
             outputMessage:
               remaining.length > 0
-                ? `Sorry, ${slot} with ${doctor} was just booked by another caller. Open slots that day: ${remaining.join(', ')}.`
-                : `Sorry, ${slot} with ${doctor} is already booked and no open slots remain that day.`,
+                ? t('booking.conflict_race', activeLang, { slot, doctor, remaining })
+                : t('booking.conflict_none', activeLang, { slot, doctor }),
             data: {
               conflict: true,
               doctor,

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { CLINIC_SLOT_TIMES, resolveClinicSlot } from './slotTime.ts';
+import { CLINIC_SLOT_TIMES, resolveClinicSlot, type ResolvedClinicSlot } from './slotTime.ts';
 
 export const DEFAULT_CLINIC_SLOTS: readonly string[] = CLINIC_SLOT_TIMES.map(t => t.label);
 
@@ -148,9 +148,12 @@ export function verifyProductionSecurityConfig(
  * Validates a requested slot against the offered OPD times and the real calendar
  * (Monday-Saturday, not in the past, no stray words). See `resolveClinicSlot`.
  */
-export function isValidClinicSlot(slot: string, nowMs: number = Date.now()): { valid: boolean; reason?: string } {
+export function isValidClinicSlot(
+  slot: string,
+  nowMs: number = Date.now()
+): { valid: boolean; reason?: string; resolved?: ResolvedClinicSlot } {
   const resolved = resolveClinicSlot(slot, nowMs);
-  return resolved.valid ? { valid: true } : { valid: false, reason: resolved.reason };
+  return resolved.valid ? { valid: true, resolved } : { valid: false, reason: resolved.reason, resolved };
 }
 
 // ---------------------------------------------------------------------------
