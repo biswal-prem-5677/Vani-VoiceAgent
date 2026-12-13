@@ -1,4 +1,5 @@
-import type { SupportedLanguage } from '../types/index.ts';
+import type { DoctorSchedule, SupportedLanguage } from '../types/index.ts';
+import { findDoctorSchedule } from './slotTime.ts';
 import { DEFAULT_CLINIC_SLOTS, isValidClinicSlot } from './actionConfirmation.ts';
 import { bookingFieldLabel, slotErrorMessage, t, type BookingField } from './i18n.ts';
 
@@ -39,6 +40,10 @@ export interface ToolExecutionOptions {
   dayClosed?: boolean;
   /** Set to false to refuse sample-data tools (production without demo data). Defaults to enabled. */
   demoToolsEnabled?: boolean;
+  /** The tenant's structured doctor schedules. When set, only these doctors, days and times can be booked. */
+  doctors?: DoctorSchedule[];
+  /** The requested day is a day this doctor does not sit (localised weekday names in `days`). */
+  doctorOffDay?: { doctor: string; day: string; days: string[] };
 }
 
 export function executeTenantTool(
@@ -77,12 +82,28 @@ export function executeTenantTool(
         };
       }
 
-      const slotValidation = isValidClinicSlot(parameters.slot);
+      // With structured schedules, the doctor must exist and the slot must fit that doctor's days and times.
+      const hasRoster = Boolean(options?.doctors && options.doctors.length > 0);
+      const schedule = hasRoster ? findDoctorSchedule(options!.doctors, parameters.doctor) : undefined;
+      if (hasRoster && !schedule) {
+        const names = options!.doctors!.map(d => d.name);
+        return {
+          success: false,
+          toolName,
+          outputMessage: t('doctor.unknown', lang, { doctors: names }),
+          data: { unknownDoctor: true, doctors: names },
+        };
+      }
+      const doctorName: string = schedule?.name ?? parameters.doctor;
+
+      const slotValidation = isValidClinicSlot(parameters.slot, Date.now(), schedule);
       if (!slotValidation.valid) {
         return {
           success: false,
           toolName,
-          outputMessage: slotValidation.resolved ? slotErrorMessage(slotValidation.resolved, lang) : String(slotValidation.reason),
+          outputMessage: slotValidation.resolved
+            ? slotErrorMessage(slotValidation.resolved, lang, { doctor: doctorName })
+            : String(slotValidation.reason),
           data: {
             invalidSlot: true,
             availableSlots: [...DEFAULT_CLINIC_SLOTS],
@@ -90,7 +111,7 @@ export function executeTenantTool(
         };
       }
 
-      const details = { doctor: parameters.doctor, slot: parameters.slot, patient: parameters.patientName };
+      const details = { doctor: doctorName, slot: parameters.slot, patient: parameters.patientName };
 
       if (!parameters.confirmed) {
         const confirmMsg = t('book.confirm_prompt', lang, details);
@@ -100,7 +121,7 @@ export function executeTenantTool(
           outputMessage: confirmMsg,
           requiresConfirmation: true,
           confirmationPrompt: confirmMsg,
-          data: { pendingBooking: { doctor: parameters.doctor, slot: parameters.slot, patientName: parameters.patientName } },
+          data: { pendingBooking: { doctor: doctorName, slot: parameters.slot, patientName: parameters.patientName } },
         };
       }
 
@@ -111,7 +132,7 @@ export function executeTenantTool(
         outputMessage: t('book.success', lang, { ...details, ref: bookingRef }),
         data: {
           bookingRef,
-          doctor: parameters.doctor,
+          doctor: doctorName,
           slot: parameters.slot,
           patientName: parameters.patientName,
           status: 'Confirmed',
@@ -121,8 +142,26 @@ export function executeTenantTool(
 
     case 'check_slot_availability': {
       const doctor = parameters.doctor?.trim();
+      const roster = options?.doctors;
+      if (roster && roster.length > 0) {
+        const names = roster.map(d => d.name);
+        if (!doctor) {
+          return { success: true, toolName, outputMessage: t('doctor.choose', lang, { doctors: names }), data: { doctors: names, availableSlots: [] } };
+        }
+        if (!findDoctorSchedule(roster, doctor)) {
+          return { success: false, toolName, outputMessage: t('doctor.unknown', lang, { doctors: names }), data: { unknownDoctor: true, doctors: names } };
+        }
+      }
       const slots = options?.availableSlots ?? [...DEFAULT_CLINIC_SLOTS];
-      const targetDoc = doctor || 'General OPD';
+      const targetDoc = (roster && roster.length > 0 ? findDoctorSchedule(roster, doctor)?.name : undefined) || doctor || 'General OPD';
+      if (options?.doctorOffDay) {
+        return {
+          success: true,
+          toolName,
+          outputMessage: t('doctor.off_day', lang, options.doctorOffDay),
+          data: { doctor: targetDoc, availableSlots: [], doctorOffDay: true },
+        };
+      }
       const dayWord = options?.day && !/^\d{4}-\d{2}-\d{2}$/.test(options.day) ? options.day.trim() : '';
 
       if (options?.dayClosed) {

@@ -330,6 +330,12 @@ test('Live model path, end to end in all five languages: booking works, replies 
       return functionCallReply([{ name: 'book_appointment', args: toolArgs(doctor, entry.slot) }]);
     },
     async ({ api, admin, caller, fake }) => {
+      // One roster entry per language so every language books the same real slot without colliding.
+      const tenantNow = (await api('GET', '/api/tenants', undefined, admin)).json.find((x: any) => x.id === TENANT);
+      const allDays = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+      const extra = E2E.map(e => ({ name: `Dr. Asha ${e.lang}`, days: allDays, times: ['10:00 AM', '11:30 AM', '04:00 PM', '05:30 PM'], aliases: [`asha ${e.lang}`, 'आशा', 'ଆଶା', 'আশা'] }));
+      const saved = await api('POST', `/api/tenants/${TENANT}`, { ...tenantNow, doctors: [...(tenantNow.doctors || []), ...extra] }, admin);
+      assert.strictEqual(saved.status, 200, JSON.stringify(saved.json));
       for (const e of E2E) {
         const token = await caller();
         const first = await turn(api, token, e.ask, { language: e.lang });
@@ -362,6 +368,79 @@ test('Live model path, end to end in all five languages: booking works, replies 
       const { resolveClinicSlot } = await import('./slotTime.ts');
       const keys = new Set(rows.map(r => resolveClinicSlot(String(r.slot), r.createdAt, { allowPast: true }).key));
       assert.strictEqual(keys.size, 1, `all five languages must resolve to the same real slot: ${[...keys]}`);
+    }
+  );
+});
+
+
+test('Doctor schedules: the live path refuses a doctor who does not sit that day or time, and unknown doctors', async () => {
+  // The fake model "helpfully" tries to book outside the roster every time.
+  const attempts: { doctor: string; slot: string }[] = [
+    { doctor: 'Dr. Mishra (Pediatrics)', slot: 'Tuesday 04:00 PM' },   // Mishra sits Mon/Wed/Fri
+    { doctor: 'Dr. Jena (Cardiology)', slot: 'Monday 04:00 PM' },      // Jena sits 10:00 and 11:30 only
+    { doctor: 'Dr. Nobody', slot: 'Monday 10:00 AM' },                 // not on the roster
+  ];
+  let i = 0;
+  await withStack(
+    call => {
+      // After the server returns a tool result the model just answers; each new caller turn tries the next bad booking.
+      const last = call.body.contents[call.body.contents.length - 1];
+      if (last?.parts?.some((part: any) => part.functionResponse)) return textReply('That is not possible.');
+      const attempt = attempts[Math.min(i++, attempts.length - 1)];
+      return functionCallReply([{ name: 'book_appointment', args: { ...attempt, patientName: 'Ravi', confirmed: true } }]);
+    },
+    async ({ api, admin, caller }) => {
+      const expected = [/Mishra.*(?:does not sit on that day|sits on)/s, /Jena.*(?:does not sit at that time|Available times)/s, /doctors are/i];
+      for (let n = 0; n < attempts.length; n += 1) {
+        const res = await turn(api, await caller(), 'Book please');
+        assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+        const result = res.json.toolCalls[0].result;
+        assert.strictEqual(result.success, false, JSON.stringify(attempts[n]));
+        assert.match(result.outputMessage, expected[n], result.outputMessage);
+        assert.strictEqual(result.data?.bookingRef, undefined);
+      }
+      assert.strictEqual(((await api('GET', `/api/appointments?tenantId=${TENANT}`, undefined, admin)).json as any[]).length, 0);
+    }
+  );
+});
+
+test('Doctor schedules: availability lists only the doctor\'s own slots, explains days off, and asks which doctor when none is named', async () => {
+  await withStack(
+    (_c, idx) => {
+      if (idx === 0) return functionCallReply([{ name: 'check_slot_availability', args: { doctor: 'Dr. Jena', day: 'Monday' } }]);
+      if (idx === 1) return textReply('ok');
+      if (idx === 2) return functionCallReply([{ name: 'check_slot_availability', args: { doctor: 'Dr. Mishra', day: 'Tuesday' } }]);
+      if (idx === 3) return textReply('ok');
+      if (idx === 4) return functionCallReply([{ name: 'check_slot_availability', args: {} }]);
+      return textReply('ok');
+    },
+    async ({ api, caller }) => {
+      const t = await caller();
+      const jena = await turn(api, t, 'When is Dr. Jena free on Monday?');
+      assert.deepStrictEqual(jena.json.toolCalls[0].result.data.availableSlots.sort(), ['10:00 AM', '11:30 AM'].sort());
+      const mishra = await turn(api, t, 'Is Dr. Mishra free on Tuesday?');
+      assert.strictEqual(mishra.json.toolCalls[0].result.data.doctorOffDay, true);
+      assert.match(mishra.json.toolCalls[0].result.outputMessage, /Monday, Wednesday, Friday/);
+      const none = await turn(api, t, 'What slots are free?');
+      assert.match(none.json.toolCalls[0].result.outputMessage, /Which doctor/);
+    }
+  );
+});
+
+test('Doctor schedules: the model is told the roster, and administrators cannot save an invalid schedule', async () => {
+  await withStack(
+    () => textReply('ok'),
+    async ({ api, admin, caller, fake }) => {
+      await turn(api, await caller(), 'Hello');
+      const prompt = String(fake.calls[0].body.systemInstruction.parts[0].text);
+      assert.ok(prompt.includes('DOCTORS AND THEIR OPD SCHEDULES'));
+      assert.ok(prompt.includes('Dr. Mishra (Pediatrics): Monday, Wednesday, Friday; slots 04:00 PM, 05:30 PM'));
+
+      const tenant = (await api('GET', '/api/tenants', undefined, admin)).json.find((x: any) => x.id === TENANT);
+      const bad = await api('POST', `/api/tenants/${TENANT}`, { ...tenant, doctors: [{ name: 'Dr. Bad', days: ['monday'], times: ['3:17 AM'] }] }, admin);
+      assert.strictEqual(bad.status, 400, 'a time that is not an offered slot must be rejected');
+      const badDay = await api('POST', `/api/tenants/${TENANT}`, { ...tenant, doctors: [{ name: 'Dr. Bad', days: ['sunday'], times: ['10:00 AM'] }] }, admin);
+      assert.strictEqual(badDay.status, 400, 'OPD is closed on Sundays');
     }
   );
 });

@@ -27,6 +27,20 @@ export function bookingFieldLabel(field: BookingField, lang: SupportedLanguage):
   return FIELD_LABELS[field][lang] ?? FIELD_LABELS[field].en;
 }
 
+const WEEKDAY_NAMES: Record<string, Record<SupportedLanguage, string>> = {
+  monday: { en: 'Monday', hi: 'सोमवार', or: 'ସୋମବାର', bn: 'সোমবার', hinglish: 'Monday' },
+  tuesday: { en: 'Tuesday', hi: 'मंगलवार', or: 'ମଙ୍ଗଳବାର', bn: 'মঙ্গলবার', hinglish: 'Tuesday' },
+  wednesday: { en: 'Wednesday', hi: 'बुधवार', or: 'ବୁଧବାର', bn: 'বুধবার', hinglish: 'Wednesday' },
+  thursday: { en: 'Thursday', hi: 'गुरुवार', or: 'ଗୁରୁବାର', bn: 'বৃহস্পতিবার', hinglish: 'Thursday' },
+  friday: { en: 'Friday', hi: 'शुक्रवार', or: 'ଶୁକ୍ରବାର', bn: 'শুক্রবার', hinglish: 'Friday' },
+  saturday: { en: 'Saturday', hi: 'शनिवार', or: 'ଶନିବାର', bn: 'শনিবার', hinglish: 'Saturday' },
+};
+
+/** Weekday names in the caller's language ("monday" -> "सोमवार"). Unknown values pass through unchanged. */
+export function weekdayNames(days: readonly string[], lang: SupportedLanguage): string[] {
+  return days.map(d => WEEKDAY_NAMES[d]?.[lang] ?? d);
+}
+
 const list = (items: unknown): string => (Array.isArray(items) ? items.join(', ') : String(items ?? ''));
 
 const CATALOG = {
@@ -94,6 +108,42 @@ const CATALOG = {
     or: p => `ଆଜି ${p.time} ସମୟ ଗତ ହୋଇଯାଇଛି। ଦୟାକରି ପରବର୍ତ୍ତୀ ସ୍ଲଟ କିମ୍ବା ଅନ୍ୟ ଦିନ ବାଛନ୍ତୁ।`,
     bn: p => `আজ ${p.time} সময়টি পার হয়ে গেছে। অনুগ্রহ করে পরের কোনো স্লট বা অন্য দিন বেছে নিন।`,
     hinglish: p => `Aaj ${p.time} ka time nikal chuka hai. Kripya baad ka slot ya doosra din chunein.`,
+  },
+  // ---- doctors and their schedules -------------------------------------------------------------------------------
+  'doctor.unknown': {
+    en: p => `I could not find a doctor by that name. Our doctors are: ${list(p.doctors)}.`,
+    hi: p => `इस नाम के कोई डॉक्टर नहीं मिले। हमारे डॉक्टर हैं: ${list(p.doctors)}।`,
+    or: p => `ଏହି ନାମର କୌଣସି ଡାକ୍ତର ମିଳିଲେ ନାହିଁ। ଆମ ଡାକ୍ତରମାନେ ହେଲେ: ${list(p.doctors)}।`,
+    bn: p => `এই নামের কোনো ডাক্তার পাওয়া যায়নি। আমাদের ডাক্তাররা হলেন: ${list(p.doctors)}।`,
+    hinglish: p => `Is naam ke koi doctor nahi mile. Hamare doctors hain: ${list(p.doctors)}.`,
+  },
+  'doctor.choose': {
+    en: p => `Which doctor would you like? Our doctors are: ${list(p.doctors)}.`,
+    hi: p => `आप किस डॉक्टर से मिलना चाहेंगे? हमारे डॉक्टर हैं: ${list(p.doctors)}।`,
+    or: p => `ଆପଣ କେଉଁ ଡାକ୍ତରଙ୍କୁ ଦେଖାଇବାକୁ ଚାହାଁନ୍ତି? ଆମ ଡାକ୍ତରମାନେ ହେଲେ: ${list(p.doctors)}।`,
+    bn: p => `আপনি কোন ডাক্তারকে দেখাতে চান? আমাদের ডাক্তাররা হলেন: ${list(p.doctors)}।`,
+    hinglish: p => `Aap kis doctor se milna chahenge? Hamare doctors hain: ${list(p.doctors)}.`,
+  },
+  'slot.err.doctor_day': {
+    en: p => `${p.doctor} does not sit on that day. ${p.doctor} sits on: ${list(p.days)}.`,
+    hi: p => `${p.doctor} उस दिन नहीं बैठते। ${p.doctor} इन दिनों बैठते हैं: ${list(p.days)}।`,
+    or: p => `${p.doctor} ସେହି ଦିନ ବସନ୍ତି ନାହିଁ। ${p.doctor} ଏହି ଦିନଗୁଡ଼ିକରେ ବସନ୍ତି: ${list(p.days)}।`,
+    bn: p => `${p.doctor} সেই দিন বসেন না। ${p.doctor} এই দিনগুলিতে বসেন: ${list(p.days)}।`,
+    hinglish: p => `${p.doctor} us din nahi baithte. ${p.doctor} in dino baithte hain: ${list(p.days)}.`,
+  },
+  'slot.err.doctor_time': {
+    en: p => `${p.doctor} does not sit at that time. Available times: ${list(p.times)}.`,
+    hi: p => `${p.doctor} उस समय नहीं बैठते। उपलब्ध समय: ${list(p.times)}।`,
+    or: p => `${p.doctor} ସେହି ସମୟରେ ବସନ୍ତି ନାହିଁ। ଉପଲବ୍ଧ ସମୟ: ${list(p.times)}।`,
+    bn: p => `${p.doctor} সেই সময়ে বসেন না। উপলব্ধ সময়: ${list(p.times)}।`,
+    hinglish: p => `${p.doctor} us time par nahi baithte. Available times: ${list(p.times)}.`,
+  },
+  'doctor.off_day': {
+    en: p => `${p.doctor} does not sit on ${p.day}. ${p.doctor} sits on: ${list(p.days)}.`,
+    hi: p => `${p.doctor} ${p.day} को नहीं बैठते। ${p.doctor} इन दिनों बैठते हैं: ${list(p.days)}।`,
+    or: p => `${p.doctor} ${p.day}ରେ ବସନ୍ତି ନାହିଁ। ${p.doctor} ଏହି ଦିନଗୁଡ଼ିକରେ ବସନ୍ତି: ${list(p.days)}।`,
+    bn: p => `${p.doctor} ${p.day} বসেন না। ${p.doctor} এই দিনগুলিতে বসেন: ${list(p.days)}।`,
+    hinglish: p => `${p.doctor} ${p.day} ko nahi baithte. ${p.doctor} in dino baithte hain: ${list(p.days)}.`,
   },
   // ---- availability --------------------------------------------------------------------------------------------
   'slots.list': {
@@ -268,7 +318,7 @@ export function t(id: MessageId, lang: SupportedLanguage, params: Params = {}): 
 }
 
 /** Localised explanation for a slot that `resolveClinicSlot` rejected. */
-export function slotErrorMessage(slot: ResolvedClinicSlot, lang: SupportedLanguage): string {
+export function slotErrorMessage(slot: ResolvedClinicSlot, lang: SupportedLanguage, extra: { doctor?: string } = {}): string {
   switch (slot.code) {
     case 'empty':
       return t('slot.err.empty', lang);
@@ -282,6 +332,10 @@ export function slotErrorMessage(slot: ResolvedClinicSlot, lang: SupportedLangua
       return t('slot.err.sunday', lang);
     case 'past':
       return t('slot.err.past', lang, slot.params);
+    case 'doctor_day':
+      return t('slot.err.doctor_day', lang, { doctor: extra.doctor ?? '', days: weekdayNames(slot.params?.days ?? [], lang) });
+    case 'doctor_time':
+      return t('slot.err.doctor_time', lang, { doctor: extra.doctor ?? '', times: slot.params?.times });
     default:
       return slot.reason || t('slot.err.empty', lang);
   }

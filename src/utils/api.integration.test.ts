@@ -487,7 +487,7 @@ test('Integration: Production server boots with bootstrap token, enforces clinic
         headers: raceHeadersA,
         body: JSON.stringify({
           tenantId: 'kalinga_clinic',
-          userText: 'Book appointment with Dr. Jena at 04:00 PM. My name is Suman',
+          userText: 'Book appointment with Dr. Mohapatra at 04:00 PM. My name is Suman',
           language: 'en',
           demoMode: true,
         }),
@@ -497,7 +497,7 @@ test('Integration: Production server boots with bootstrap token, enforces clinic
         headers: raceHeadersB,
         body: JSON.stringify({
           tenantId: 'kalinga_clinic',
-          userText: 'Book appointment with Dr. Jena at 04:00 PM. My name is Vikram',
+          userText: 'Book appointment with Dr. Mohapatra at 04:00 PM. My name is Vikram',
           language: 'en',
           demoMode: true,
         }),

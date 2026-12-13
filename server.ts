@@ -41,10 +41,13 @@ import {
   evaluateUserConfirmation,
   RETENTION_POLICY_DAYS,
 } from './src/utils/actionConfirmation.ts';
-import { slotErrorMessage, t } from './src/utils/i18n.ts';
+import { slotErrorMessage, t, weekdayNames } from './src/utils/i18n.ts';
 import {
   availableSlotLabels,
+  findDoctorSchedule,
   normalizeDoctorKey,
+  resolveDayToDateIso,
+  weekdayOfDate,
   resolveClinicSlot,
   slotKeyForStoredRow,
 } from './src/utils/slotTime.ts';
@@ -1426,17 +1429,29 @@ function executeServerToolWithDurability(params: {
   const { calledName, callArgs, tenant, sessionId, activeLang, userConfirmed, isDemo, idempotencyKey, req } = params;
 
   if (calledName === 'check_slot_availability') {
-    const bookedKeys = getBookedSlotKeys(
-      tenant.id,
-      typeof callArgs.doctor === 'string' ? callArgs.doctor : undefined,
-      Boolean(isDemo)
-    );
+    const spokenDoctor = typeof callArgs.doctor === 'string' ? callArgs.doctor : undefined;
+    const doctorSchedule = findDoctorSchedule(tenant.doctors, spokenDoctor || '');
+    const bookedKeys = getBookedSlotKeys(tenant.id, doctorSchedule?.name ?? spokenDoctor, Boolean(isDemo));
     const dayText = typeof callArgs.day === 'string' ? callArgs.day : undefined;
-    const availableSlots = availableSlotLabels(dayText, bookedKeys);
+    const availableSlots = availableSlotLabels(dayText, bookedKeys, Date.now(), doctorSchedule);
+    // "Dr. X on Tuesday" when Dr. X does not sit on Tuesdays: say so and list the days instead of "no slots".
+    let doctorOffDay: { doctor: string; day: string; days: string[] } | undefined;
+    if (doctorSchedule && dayText && availableSlots && availableSlots.length === 0) {
+      const dateIso = resolveDayToDateIso(dayText);
+      if (dateIso && !doctorSchedule.days.includes(weekdayOfDate(dateIso) as any)) {
+        doctorOffDay = {
+          doctor: doctorSchedule.name,
+          day: weekdayNames([weekdayOfDate(dateIso)], activeLang)[0],
+          days: weekdayNames(doctorSchedule.days, activeLang),
+        };
+      }
+    }
     return executeTenantTool(calledName, callArgs, tenant.name, activeLang, {
       availableSlots: availableSlots ?? [],
       day: dayText,
       dayClosed: availableSlots === null,
+      doctors: tenant.doctors,
+      doctorOffDay,
     });
   }
 
@@ -1446,6 +1461,7 @@ function executeServerToolWithDurability(params: {
   if (!requiresConfirmationGate) {
     return executeTenantTool(calledName, callArgs, tenant.name, activeLang, {
       demoToolsEnabled: SEED_DEMO_DATA || Boolean(isDemo),
+      doctors: tenant.doctors,
     });
   }
 
@@ -1504,6 +1520,7 @@ function executeServerToolWithDurability(params: {
       : undefined;
 
   const toolResult = executeTenantTool(calledName, callArgs, tenant.name, activeLang, {
+    doctors: tenant.doctors,
     bookingRef: generatedBookingRef,
   });
 
@@ -1538,19 +1555,22 @@ function executeServerToolWithDurability(params: {
 
   if (toolResult.success && callArgs.confirmed && pendingRow) {
     if (calledName === 'book_appointment') {
-      const doctor = String(callArgs.doctor).trim();
+      const spokenDoctor = String(callArgs.doctor).trim();
+      // With structured schedules the stored doctor is the canonical name, so "Dr. Jena" and "Dr. Jena (Cardiology)" are one doctor.
+      const doctorSchedule = findDoctorSchedule(tenant.doctors, spokenDoctor);
+      const doctor = doctorSchedule?.name ?? spokenDoctor;
       const slot = String(callArgs.slot).trim();
       const patientName = String(callArgs.patientName).trim();
 
       db.exec('BEGIN IMMEDIATE');
       try {
-        const resolvedSlot = resolveClinicSlot(slot);
+        const resolvedSlot = resolveClinicSlot(slot, Date.now(), { schedule: doctorSchedule });
         if (!resolvedSlot.valid || !resolvedSlot.key) {
           db.exec('ROLLBACK');
           return {
             success: false,
             toolName: calledName,
-            outputMessage: slotErrorMessage(resolvedSlot, activeLang),
+            outputMessage: slotErrorMessage(resolvedSlot, activeLang, { doctor }),
             data: { invalidSlot: true, actionId: pendingRow.id },
           };
         }
@@ -1562,7 +1582,8 @@ function executeServerToolWithDurability(params: {
           );
           db.exec('COMMIT');
           const remaining =
-            availableSlotLabels(resolvedSlot.dateIso, getBookedSlotKeys(tenant.id, doctor, Boolean(isDemo))) ?? [];
+            availableSlotLabels(resolvedSlot.dateIso, getBookedSlotKeys(tenant.id, doctor, Boolean(isDemo)), Date.now(), doctorSchedule) ??
+            [];
           return {
             success: false,
             toolName: calledName,
@@ -1660,8 +1681,9 @@ function executeServerToolWithDurability(params: {
         }
         const errMsg = String(err?.message || err || '');
         if (/UNIQUE constraint failed/i.test(errMsg)) {
-          const retryDay = resolveClinicSlot(slot).dateIso;
-          const remaining = availableSlotLabels(retryDay, getBookedSlotKeys(tenant.id, doctor, Boolean(isDemo))) ?? [];
+          const retryDay = resolveClinicSlot(slot, Date.now(), { schedule: doctorSchedule }).dateIso;
+          const remaining =
+            availableSlotLabels(retryDay, getBookedSlotKeys(tenant.id, doctor, Boolean(isDemo)), Date.now(), doctorSchedule) ?? [];
           return {
             success: false,
             toolName: calledName,
@@ -3656,7 +3678,7 @@ app.post(
     const tRag0 = performance.now();
     const ragResults = searchKnowledgeBase(userText, tenant.knowledgeBase, 4, 0.15);
     const ragMs = Math.max(1, Math.round(performance.now() - tRag0));
-    let workingMemory: Record<string, string> = extractEntitiesFromInput(userText, memory || {});
+    let workingMemory: Record<string, string> = extractEntitiesFromInput(userText, memory || {}, tenant.doctors);
 
     // 5. Explicit Offline Demo Mode or missing GEMINI_API_KEY fallback
     if (demoMode) {

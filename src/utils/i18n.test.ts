@@ -45,7 +45,7 @@ const SAMPLE_PARAMS = {
   fields: ['field one', 'field two'], doctor: 'Dr. Jena', slot: 'Monday 10:00 AM', patient: 'Asha', ref: 'KAL-APT-ABC123',
   times: ['10:00 AM', '11:30 AM'], time: '10:00 AM', day: 'Monday', slots: ['10:00 AM', '11:30 AM'], remaining: ['11:30 AM'],
   orderId: 'ORD-98421', status: 'Out for delivery', courier: 'Bluedart', eta: 'Today', newDate: 'Monday', exam: 'JEE Main',
-  rank: 1000, branch: 'Computer Science', cutoff: 18500, eligible: true, excerpt: 'Consultation fee is 500',
+  rank: 1000, branch: 'Computer Science', cutoff: 18500, eligible: true, excerpt: 'Consultation fee is 500', doctors: ['Dr. Jena', 'Dr. Mishra'], days: ['Monday', 'Friday'],
 };
 
 test('Catalog: every message exists in all five languages, uses the right script, and differs from English', () => {
@@ -259,4 +259,59 @@ test('Language detection: short neutral replies keep the call language; real Eng
   assert.strictEqual(detectLanguage('I want to talk to a human', 'hinglish').detected, 'en');
   assert.strictEqual(detectLanguage('namaste kaise ho', 'en').detected, 'hinglish', 'Romanised Hindi must be answered in Roman script, not Devanagari');
   assert.strictEqual(detectLanguage('yes', 'en').detected, 'en');
+});
+
+// -------------------------------------------------------------------------------------------------------------------
+// Doctor schedules
+// -------------------------------------------------------------------------------------------------------------------
+import { availableSlotLabels, findDoctorSchedule } from './slotTime.ts';
+
+test('Doctor schedules: slots obey the doctor\'s days and times, in every language', () => {
+  const [jena, mishra] = clinic.doctors!;
+  // Dr. Mishra sits Mon/Wed/Fri 4:00 and 5:30 PM. NOW is Monday 13:30 IST.
+  assert.strictEqual(resolveClinicSlot('Monday 04:00 PM', NOW, { schedule: mishra }).key, '2026-11-30 16:00');
+  const tuesday = resolveClinicSlot('Tuesday 04:00 PM', NOW, { schedule: mishra });
+  assert.strictEqual(tuesday.code, 'doctor_day');
+  assert.deepStrictEqual(tuesday.params?.days, ['monday', 'wednesday', 'friday']);
+  assert.strictEqual(resolveClinicSlot('Monday 10:00 AM', NOW, { schedule: mishra }).code, 'doctor_time');
+  assert.strictEqual(resolveClinicSlot('Tuesday 04:00 PM', NOW, { schedule: jena }).code, 'doctor_time');
+  // No day given: the next day the doctor actually sits (Tuesday is skipped for Mishra).
+  assert.strictEqual(resolveClinicSlot('05:30 PM', Date.UTC(2026, 11, 1, 8, 0, 0), { schedule: mishra }).key, '2026-12-02 17:30');
+  // Availability is the doctor's own list, and empty on a day off.
+  assert.deepStrictEqual(availableSlotLabels('Tuesday', new Set(), NOW, jena), ['10:00 AM', '11:30 AM']);
+  assert.deepStrictEqual(availableSlotLabels('Tuesday', new Set(), NOW, mishra), []);
+  assert.deepStrictEqual(availableSlotLabels('Monday', new Set(['2026-11-30 16:00']), NOW, mishra), ['05:30 PM']);
+
+  // Every language: the refusal explains it in the caller's language and names the days or times.
+  for (const lang of SUPPORTED_LANGUAGES) {
+    const day = slotErrorMessage(tuesday, lang, { doctor: mishra.name });
+    assertLooksLike(lang, day.replace(/Dr\. Mishra \(Pediatrics\)|Monday|Wednesday|Friday/g, ''), `doctor_day/${lang}`);
+    assert.ok(day.includes(mishra.name));
+    const time = slotErrorMessage(resolveClinicSlot('Monday 10:00 AM', NOW, { schedule: mishra }), lang, { doctor: mishra.name });
+    assertLooksLike(lang, time.replace(/Dr\. Mishra \(Pediatrics\)|\d{1,2}:\d{2} [AP]M/g, ''), `doctor_time/${lang}`);
+    assert.ok(time.includes('04:00 PM'));
+  }
+});
+
+test('Doctor schedules: doctors are found by name, short name or alias in any script, and booking refuses strangers', () => {
+  const doctors = clinic.doctors!;
+  for (const spoken of ['Dr. Jena', 'dr jena', 'Jena', 'Dr. Jena (Cardiology)', 'ଡାକ୍ତର ଜେନାଙ୍କ', 'डॉक्टर जेना', 'ডাক্তার জেনা']) {
+    assert.strictEqual(findDoctorSchedule(doctors, spoken)?.name, 'Dr. Jena (Cardiology)', spoken);
+  }
+  assert.strictEqual(findDoctorSchedule(doctors, 'Dr. Nobody'), undefined);
+  assert.strictEqual(findDoctorSchedule(doctors, ''), undefined);
+  assert.strictEqual(findDoctorSchedule(undefined, 'Jena'), undefined);
+
+  for (const lang of SUPPORTED_LANGUAGES) {
+    const unknown = executeTenantTool('book_appointment', { doctor: 'Dr. Nobody', slot: 'Monday 10:00 AM', patientName: 'Asha' }, 'K', lang, { doctors });
+    assert.strictEqual(unknown.success, false);
+    assert.strictEqual(unknown.data.unknownDoctor, true);
+    assertLooksLike(lang, unknown.outputMessage.replace(/Dr\. [A-Za-z]+ \([A-Za-z ]+\)/g, ''), `unknown doctor/${lang}`);
+    const wrongDay = executeTenantTool('book_appointment', { doctor: 'mishra', slot: 'Tuesday 04:00 PM', patientName: 'Asha' }, 'K', lang, { doctors });
+    assert.strictEqual(wrongDay.success, false);
+    assertLooksLike(lang, wrongDay.outputMessage.replace(/Dr\. Mishra \(Pediatrics\)|Monday|Wednesday|Friday/g, ''), `wrong day/${lang}`);
+    const ok = executeTenantTool('book_appointment', { doctor: 'mishra', slot: 'Wednesday 05:30 PM', patientName: 'Asha' }, 'K', lang, { doctors });
+    assert.strictEqual(ok.requiresConfirmation, true);
+    assert.ok(ok.outputMessage.includes('Dr. Mishra (Pediatrics)'), 'the canonical doctor name is used');
+  }
 });

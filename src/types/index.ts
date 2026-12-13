@@ -33,6 +33,20 @@ export interface DocumentChunk {
   addedAt: string;
 }
 
+export type Weekday = 'monday' | 'tuesday' | 'wednesday' | 'thursday' | 'friday' | 'saturday';
+
+/** A doctor and the OPD days and offered slot times they sit. Booking and availability obey this. */
+export interface DoctorSchedule {
+  /** Canonical name used on appointments, for example "Dr. Jena (Cardiology)". */
+  name: string;
+  specialty?: string;
+  /** Other spellings callers use, including other scripts (for example "जेना", "ଜେନା", "জেনা"). */
+  aliases?: string[];
+  days: Weekday[];
+  /** Offered slot labels this doctor sits, for example ["10:00 AM", "11:30 AM"]. */
+  times: string[];
+}
+
 export interface TenantConfig {
   id: string;
   name: string;
@@ -55,6 +69,8 @@ export interface TenantConfig {
   greetings: Record<SupportedLanguage, string>;
   fillers: Record<SupportedLanguage, string[]>;
   knowledgeBase: DocumentChunk[];
+  /** Optional structured doctor schedules. When present, booking only accepts these doctors, days and times. */
+  doctors?: DoctorSchedule[];
   tools: TenantTool[];
   humanHandoffContact: {
     department: string;

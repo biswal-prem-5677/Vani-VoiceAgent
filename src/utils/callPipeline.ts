@@ -1,5 +1,5 @@
-import type { SupportedLanguage, TenantConfig, CallTurn, LatencyBreakdown } from '../types/index.ts';
-import { extractSlotHints } from './slotTime.ts';
+import type { DoctorSchedule, SupportedLanguage, TenantConfig, CallTurn, LatencyBreakdown } from '../types/index.ts';
+import { extractSlotHints, normalizeDoctorKey } from './slotTime.ts';
 import { t } from './i18n.ts';
 import { detectLanguage } from './languageDetector.ts';
 import { searchKnowledgeBase, RELEVANCE_THRESHOLD } from './ragEngine.ts';
@@ -47,18 +47,27 @@ export function getNaturalFiller(tenant: TenantConfig, lang: SupportedLanguage):
  * - 'order' does NOT match 'border'
  * - 'human' does NOT match 'humanities'
  */
-export function extractEntitiesFromInput(text: string, currentMemory: Record<string, string>): Record<string, string> {
+export function extractEntitiesFromInput(
+  text: string,
+  currentMemory: Record<string, string>,
+  doctors?: readonly DoctorSchedule[]
+): Record<string, string> {
   const updated = { ...currentMemory };
   const lower = text.toLowerCase();
 
-  // Doctor match with word boundaries and script checks
-  if (/\b(?:dr\.?\s*)?jena\b/i.test(lower) || /ଜେନା/.test(text) || /जेना/.test(text) || /জেনা/.test(text)) {
-    updated.doctor = 'Dr. Jena (Cardiology)';
-  } else if (/\b(?:dr\.?\s*)?mohapatra\b/i.test(lower) || /ମହାପାତ୍ର/.test(text) || /महापात्रा/.test(text) || /মহাপাত্র/.test(text)) {
-    updated.doctor = 'Dr. Mohapatra (General Medicine)';
-  } else if (/\b(?:dr\.?\s*)?mishra\b/i.test(lower) || /ମିଶ୍ର/.test(text) || /मिश्रा/.test(text) || /মিশ্র/.test(text)) {
-    updated.doctor = 'Dr. Mishra (Pediatrics)';
-  }
+  // Doctor: matched against the tenant's own roster (name plus aliases in any script), never a hard-coded list.
+  const matchedDoctor = (doctors || []).find(doctor =>
+    [doctor.name, ...(doctor.aliases || [])].some(alias => {
+      const key = normalizeDoctorKey(alias);
+      if (!key) return false;
+      // Latin names match whole words ("jena" is not inside "jenakshi"); other scripts match as a substring so that
+      // suffixes such as Odia "ଜେନାଙ୍କ" (Dr. Jena's) still match.
+      return /^[\x20-\x7e]+$/.test(key)
+        ? new RegExp(`(?:^|[^\\p{L}])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^\\p{L}])`, 'iu').test(lower)
+        : text.includes(alias);
+    })
+  );
+  if (matchedDoctor) updated.doctor = matchedDoctor.name;
 
   // Day and time come from the shared multilingual slot parser (English, Hinglish, Hindi, Odia, Bengali; Indic digits).
   const slotHints = extractSlotHints(text);
@@ -153,7 +162,7 @@ export function processTurn(input: ProcessTurnInput): ProcessTurnOutput {
   }
 
   // 4. Memory & Entity Extraction
-  const updatedMemory = extractEntitiesFromInput(userInput, callMemory);
+  const updatedMemory = extractEntitiesFromInput(userInput, callMemory, tenant.doctors);
 
   // Check if caller is confirming a pending action (rejects negations and hedging)
   const isConfirmation = evaluateUserConfirmation(userInput);

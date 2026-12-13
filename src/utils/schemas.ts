@@ -1,3 +1,4 @@
+import { CLINIC_SLOT_TIMES } from './slotTime.ts';
 import { z } from 'zod';
 
 export const SupportedLanguageSchema = z.enum(['en', 'hi', 'or', 'bn', 'hinglish']);
@@ -70,6 +71,20 @@ export const TenantToolSchema = z.object({
   handlerType: z.enum(['mock_appointment', 'mock_order', 'mock_admission', 'mock_ticket', 'custom_api']),
 });
 
+const DoctorScheduleSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  specialty: z.string().trim().max(120).optional(),
+  aliases: z.array(z.string().trim().min(1).max(80)).max(12).optional(),
+  days: z.array(z.enum(['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'])).min(1).max(6),
+  times: z
+    .array(z.string())
+    .min(1)
+    .max(CLINIC_SLOT_TIMES.length)
+    .refine(times => times.every(t => CLINIC_SLOT_TIMES.some(slot => slot.label === t)), {
+      message: `Times must be offered slot labels: ${CLINIC_SLOT_TIMES.map(t => t.label).join(', ')}`,
+    }),
+});
+
 export const TenantConfigSchema = z.object({
   id: z.string().trim().min(2).max(80).regex(/^[a-zA-Z0-9_-]+$/, 'Invalid tenant ID format'),
   name: z.string().trim().min(2).max(120),
@@ -91,6 +106,7 @@ export const TenantConfigSchema = z.object({
   systemPrompt: z.string().trim().min(1).max(2500),
   greetings: z.record(z.string(), z.string().max(600)),
   fillers: z.record(z.string(), z.array(z.string().max(240)).max(10)),
+  doctors: z.array(DoctorScheduleSchema).max(50).optional(),
   knowledgeBase: z.array(DocumentChunkSchema).max(50, 'Maximum 50 knowledge chunks per tenant'),
   tools: z.array(TenantToolSchema).max(15),
   humanHandoffContact: z.object({

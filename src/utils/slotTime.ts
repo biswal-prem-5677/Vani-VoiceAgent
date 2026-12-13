@@ -81,7 +81,7 @@ function splitWords(text: string): string[] {
   return text.split(/[\s,.;:।]+/).filter(Boolean);
 }
 
-export type SlotErrorCode = 'empty' | 'offered_times' | 'unknown_words' | 'multiple_days' | 'sunday' | 'past';
+export type SlotErrorCode = 'empty' | 'offered_times' | 'unknown_words' | 'multiple_days' | 'sunday' | 'past' | 'doctor_day' | 'doctor_time';
 
 export interface ResolvedClinicSlot {
   valid: boolean;
@@ -89,7 +89,7 @@ export interface ResolvedClinicSlot {
   reason?: string;
   code?: SlotErrorCode;
   /** Parameters for the localised message (offered times, the time that already passed). */
-  params?: { times?: string[]; time?: string };
+  params?: { times?: string[]; time?: string; days?: string[] };
   /** Absolute start time (UTC epoch ms). */
   startMs?: number;
   /** Canonical IST key `YYYY-MM-DD HH:mm`; stable across wording. */
@@ -100,9 +100,17 @@ export interface ResolvedClinicSlot {
   timeLabel?: string;
 }
 
+/** The days and times a particular doctor sits (a `DoctorSchedule` satisfies this). */
+export interface SlotSchedule {
+  days: readonly string[];
+  times: readonly string[];
+}
+
 export interface ResolveOptions {
   /** Used when back-filling old rows: do not reject a time that has already passed. */
   allowPast?: boolean;
+  /** Restrict to one doctor's working days and times. */
+  schedule?: SlotSchedule;
 }
 
 function pad(n: number): string {
@@ -231,6 +239,23 @@ export function resolveClinicSlot(slotText: string, nowMs: number = Date.now(), 
     };
   }
 
+  const schedule = options.schedule;
+  if (schedule && !schedule.times.includes(time.label)) {
+    return {
+      valid: false,
+      code: 'doctor_time',
+      params: { times: [...schedule.times] },
+      reason: `That doctor does not sit at ${time.label}. Available times: ${schedule.times.join(', ')}.`,
+    };
+  }
+  const dayAllowed = (dow: number) => !schedule || schedule.days.includes(WEEKDAYS[dow]);
+  const doctorDayError = (): ResolvedClinicSlot => ({
+    valid: false,
+    code: 'doctor_day',
+    params: { days: schedule ? [...schedule.days] : [] },
+    reason: `That doctor does not sit on that day. Days: ${schedule ? schedule.days.join(', ') : ''}.`,
+  });
+
   const nowParts = istParts(nowMs);
   const sundayReason = 'Routine outpatient OPD is closed on Sundays. Please pick Monday through Saturday.';
   const startFor = (offset: number) => startMsFor(nowParts.y, nowParts.m, nowParts.d + offset, time.hour, time.minute);
@@ -256,13 +281,16 @@ export function resolveClinicSlot(slotText: string, nowMs: number = Date.now(), 
     const diff = (target - nowParts.dow + 7) % 7;
     offset = diff === 0 ? (startFor(0) > nowMs ? 0 : 7) : diff;
   } else {
-    // No day given: next occurrence of that time, skipping Sundays.
+    // No day given: next occurrence of that time on a day the doctor sits (never a Sunday).
     offset = startFor(0) > nowMs ? 0 : 1;
-    while (dowFor(offset) === 0) offset += 1;
+    for (let guard = 0; guard < 14 && (dowFor(offset) === 0 || !dayAllowed(dowFor(offset))); guard += 1) offset += 1;
   }
 
   if (dowFor(offset) === 0) {
     return { valid: false, code: 'sunday', reason: sundayReason };
+  }
+  if (!dayAllowed(dowFor(offset))) {
+    return doctorDayError();
   }
 
   const startMs = startFor(offset);
@@ -289,7 +317,7 @@ export function normalizeDoctorKey(name: string): string {
     .toLowerCase()
     .replace(/\([^)]*\)/g, ' ')
     .replace(/\bdr\b\.?/g, ' ')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -306,9 +334,16 @@ export function resolveDayToDateIso(dayText: string | undefined, nowMs: number =
  * Offered slot labels that are still free and still in the future on a given IST date.
  * `bookedKeys` holds canonical keys of confirmed appointments for the relevant doctor(s).
  */
-export function availableSlotLabelsForDate(dateIso: string, bookedKeys: ReadonlySet<string>, nowMs: number = Date.now()): string[] {
+export function availableSlotLabelsForDate(
+  dateIso: string,
+  bookedKeys: ReadonlySet<string>,
+  nowMs: number = Date.now(),
+  schedule?: SlotSchedule
+): string[] {
   const [y, m, d] = dateIso.split('-').map(Number);
+  if (schedule && !schedule.days.includes(WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()])) return [];
   return CLINIC_SLOT_TIMES.filter(t => {
+    if (schedule && !schedule.times.includes(t.label)) return false;
     const key = `${dateIso} ${pad(t.hour)}:${pad(t.minute)}`;
     if (bookedKeys.has(key)) return false;
     return startMsFor(y, m - 1, d, t.hour, t.minute) > nowMs;
@@ -321,18 +356,45 @@ export function availableSlotLabelsForDate(dateIso: string, bookedKeys: Readonly
  * "book 10:00 AM" and "what is free?" always agree. With a day (word or ISO date), that IST date is used.
  * Returns `null` when the requested day is not bookable (for example a Sunday).
  */
-export function availableSlotLabels(dayText: string | undefined, bookedKeys: ReadonlySet<string>, nowMs: number = Date.now()): string[] | null {
+export function availableSlotLabels(
+  dayText: string | undefined,
+  bookedKeys: ReadonlySet<string>,
+  nowMs: number = Date.now(),
+  schedule?: SlotSchedule
+): string[] | null {
   const day = (dayText || '').trim();
   if (!day) {
     return CLINIC_SLOT_TIMES.filter(t => {
-      const next = resolveClinicSlot(t.label, nowMs);
+      if (schedule && !schedule.times.includes(t.label)) return false;
+      const next = resolveClinicSlot(t.label, nowMs, { schedule });
       return next.valid && next.key !== undefined && !bookedKeys.has(next.key);
     }).map(t => t.label);
   }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(day)) return availableSlotLabelsForDate(day, bookedKeys, nowMs);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day)) return availableSlotLabelsForDate(day, bookedKeys, nowMs, schedule);
   const dateIso = resolveDayToDateIso(day, nowMs);
   if (!dateIso) return null;
-  return availableSlotLabelsForDate(dateIso, bookedKeys, nowMs);
+  return availableSlotLabelsForDate(dateIso, bookedKeys, nowMs, schedule);
+}
+
+/** Weekday name (English, lower case) of an IST calendar date `YYYY-MM-DD`. */
+export function weekdayOfDate(dateIso: string): string {
+  const [y, m, d] = dateIso.split('-').map(Number);
+  return WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+}
+
+/** Find a doctor by canonical name, short name ("jena") or any alias, in any script. */
+export function findDoctorSchedule<T extends { name: string; aliases?: string[] }>(doctors: readonly T[] | undefined, spoken: string): T | undefined {
+  if (!doctors || doctors.length === 0) return undefined;
+  const wanted = normalizeDoctorKey(spoken);
+  if (!wanted) return undefined;
+  const matches = (candidate: string) => {
+    const key = normalizeDoctorKey(candidate);
+    if (key.length === 0) return false;
+    if (key === wanted || key.startsWith(`${wanted} `) || wanted.startsWith(`${key} `) || wanted.split(' ').includes(key)) return true;
+    // Indic scripts attach suffixes to names (Odia "ଜେନାଙ୍କ" = "Jena's"), so an alias may be a prefix of the spoken word.
+    return !isLatin(key) && wanted.split(' ').some(word => word.startsWith(key));
+  };
+  return doctors.find(d => matches(d.name) || (d.aliases || []).some(matches));
 }
 
 /** Loose hints from free speech (any supported language). Used by the offline demo pipeline, never for validation. */

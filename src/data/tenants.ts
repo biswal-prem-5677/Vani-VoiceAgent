@@ -74,6 +74,30 @@ export const INITIAL_TENANTS: TenantConfig[] = [
         addedAt: '2026-10-15',
       },
     ],
+    // Structured OPD schedules. They mirror the "Doctor Specialty & Schedules" knowledge chunk above, and booking enforces them.
+    doctors: [
+      {
+        name: 'Dr. Jena (Cardiology)',
+        specialty: 'Cardiology',
+        aliases: ['jena', 'ଜେନା', 'जेना', 'জেনা'],
+        days: ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'],
+        times: ['10:00 AM', '11:30 AM'],
+      },
+      {
+        name: 'Dr. Mishra (Pediatrics)',
+        specialty: 'Pediatrics',
+        aliases: ['mishra', 'ମିଶ୍ର', 'मिश्रा', 'মিশ্র'],
+        days: ['monday', 'wednesday', 'friday'],
+        times: ['04:00 PM', '05:30 PM'],
+      },
+      {
+        name: 'Dr. Mohapatra (General Medicine)',
+        specialty: 'General Medicine',
+        aliases: ['mohapatra', 'ମହାପାତ୍ର', 'महापात्रा', 'মহাপাত্র'],
+        days: ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'],
+        times: ['10:00 AM', '11:30 AM', '04:00 PM'],
+      },
+    ],
     tools: [
       {
         id: 't_apt',

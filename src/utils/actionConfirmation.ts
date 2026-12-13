@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { CLINIC_SLOT_TIMES, resolveClinicSlot, type ResolvedClinicSlot } from './slotTime.ts';
+import { CLINIC_SLOT_TIMES, resolveClinicSlot, type ResolvedClinicSlot, type SlotSchedule } from './slotTime.ts';
 
 export const DEFAULT_CLINIC_SLOTS: readonly string[] = CLINIC_SLOT_TIMES.map(t => t.label);
 
@@ -150,9 +150,10 @@ export function verifyProductionSecurityConfig(
  */
 export function isValidClinicSlot(
   slot: string,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  schedule?: SlotSchedule
 ): { valid: boolean; reason?: string; resolved?: ResolvedClinicSlot } {
-  const resolved = resolveClinicSlot(slot, nowMs);
+  const resolved = resolveClinicSlot(slot, nowMs, { schedule });
   return resolved.valid ? { valid: true, resolved } : { valid: false, reason: resolved.reason, resolved };
 }
 
