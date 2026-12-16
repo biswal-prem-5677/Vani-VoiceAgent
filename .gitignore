@@ -9,3 +9,6 @@ coverage/
 /data/
 .playwright-cli/
 .aistudio/
+
+# Output of `npm run eval:live`
+eval-report.json

@@ -76,3 +76,10 @@ test('Escalation: asks for a person escalate; incidental words do not', () => {
     assert.strictEqual(checkHumanEscalationRequest(no), false, `must not escalate: ${no}`);
   }
 });
+
+test('Safety: chest pain with an intensifier is still caught in Hinglish (found by the evaluation harness)', () => {
+  for (const text of ['mujhe seene mein bahut dard ho raha hai', 'mere seene me tez dard hai', 'seene mein bahut zyada dard', 'sine mein dard ho raha hai']) {
+    assert.ok(checkEmergencyCondition(text, 'hinglish', clinic), text);
+  }
+  assert.strictEqual(checkEmergencyCondition('seene mein dard nahi hai, fees batao', 'hinglish', clinic), null);
+});

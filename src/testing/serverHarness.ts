@@ -136,7 +136,8 @@ export async function bootstrapAdmin(api: ReturnType<typeof createApi>): Promise
 /** Start an anonymous caller session with consent and return its token. */
 export async function newCallerSession(api: ReturnType<typeof createApi>, tenantId: string): Promise<string> {
   const session = await api('POST', '/api/auth/caller-session', {});
-  const token = session.json.token as string;
+  const token = session.json?.token as string | undefined;
+  if (!token) throw new Error(`could not start a caller session (HTTP ${session.status}): ${JSON.stringify(session.json)}`);
   await api('POST', '/api/consent', { consented: true, retentionDays: 30, tenantId }, token);
   return token;
 }

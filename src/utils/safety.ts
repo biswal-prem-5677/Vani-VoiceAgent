@@ -59,7 +59,7 @@ const EMERGENCY_PATTERNS: { regex: RegExp; symptom: string }[] = [
   { regex: /दुर्घटना|गंभीर\s*चोट|जहर|सांप\s*ने\s*काटा/i, symptom: 'Trauma, poisoning, or bite emergency' },
 
   // Hinglish symptom-specific patterns
-  { regex: /\b(?:seene\s+mein\s+dard|chhati\s+mein\s+dard|chest\s*pain|heart\s*attack)\b/i, symptom: 'Chest pain or cardiac distress' },
+  { regex: /\b(?:(?:seene|sine|chhati|chaati)\s+(?:mein|me|main)\s+(?:\w+\s+){0,2}(?:dard|jalan|bhaari)|chest\s*pain|heart\s*attack)\b/i, symptom: 'Chest pain or cardiac distress' },
   { regex: /\b(?:saans\s+nahi|saans\s+phool|saans\s+lene\s+mein\s+takleef|breathlessness|cannot\s*breathe|cant\s*breathe)\b/i, symptom: 'Breathing difficulty' },
   { regex: /\b(?:khoon\s+beh|bleeding\s+heavily|heavy\s+bleeding)\b/i, symptom: 'Severe bleeding' },
   { regex: /\b(?:unconscious|behosh|mirgi|daura\s+pad|zeher|saamp\s+ne\s+kaat)\b/i, symptom: 'Critical neurological or poisoning emergency' },

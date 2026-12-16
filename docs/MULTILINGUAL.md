@@ -22,6 +22,21 @@ messages, slot parity (the same appointment said in five languages resolves to t
 stickiness, retrieval, emergencies, escalation and confirmation. `llm.integration.test.ts` books an appointment in every
 language through the live-model path against a fake Gemini server and checks the database row and the spoken reply.
 
+## Checking the real model
+
+The suite above proves the plumbing with a fake model. To measure the real Gemini model in every language, run:
+
+```bash
+GEMINI_API_KEY=... npm run eval:live
+```
+
+It boots the server on a temporary database and drives it with callers in all five languages: FAQ answers from the knowledge
+base, booking only after explicit confirmation, refusing a doctor's day off, resisting prompt injection, emergencies and "talk to
+a person". It prints a per-language table and writes `eval-report.json` (with every reply, for native speakers to read).
+It exits with code 1 if any deterministic safety case fails or the model pass rate is below `EVAL_MIN_PASS_RATE` (default 0.8).
+The harness itself is tested (`evalHarness.test.ts`): it passes a well-behaved fake model and fails an English-only model and one
+that leaks its prompt.
+
 ## What is not verified
 
 - **Native-speaker review.** Hindi, Odia, Bengali and Hinglish wording in `i18n.ts` and the safety lists was drafted for this
@@ -29,7 +44,7 @@ language through the live-model path against a fake Gemini server and checks the
 - **Speech.** Speech recognition and synthesis run in the browser. Odia and Bengali recognition and voices depend on the
   caller's browser and operating system and were not tested on real devices.
 - **Real model quality.** The live-model tests use a fake Gemini, so they verify the plumbing, not Gemini's Odia or Bengali.
-  Run a small evaluation with the real model per language before launch.
+  Run `npm run eval:live` with your key before launch and have a native speaker read `eval-report.json`.
 - **Dialects and spelling variants.** Romanised Odia and Bengali are only lightly supported; Hinglish spelling varies widely.
 
 ## Adding a language
