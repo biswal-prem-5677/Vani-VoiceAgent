@@ -13,6 +13,7 @@ Hindi in Roman script mixed with English)**.
 | Language detection | Script first, then Roman-script markers; short neutral replies keep the call language | `languageDetector.ts` |
 | Knowledge retrieval | Multilingual concept lexicon maps Hindi/Odia/Bengali/Hinglish words to the English keywords documents use | `ragEngine.ts` |
 | Safety (emergency, self-harm, "talk to a person") | Per-language patterns, negation and past-history guards | `safety.ts` |
+| Spoken output (browser) | A voice is used only for a language it can speak; with no matching voice the reply stays on screen as text and the caller is told | `voiceSelection.ts`, `speechSynthesis.ts` |
 | Confirmation ("yes" / "no") | Script-aware word boundaries and negation lists | `actionConfirmation.ts` |
 
 ## What is tested
@@ -41,8 +42,11 @@ that leaks its prompt.
 
 - **Native-speaker review.** Hindi, Odia, Bengali and Hinglish wording in `i18n.ts` and the safety lists was drafted for this
   project. Have a native speaker, ideally from the target clinic, review every message and the emergency phrases.
-- **Speech.** Speech recognition and synthesis run in the browser. Odia and Bengali recognition and voices depend on the
-  caller's browser and operating system and were not tested on real devices.
+- **Speech.** Recognition and synthesis run in the browser. Voice choice is unit-tested on realistic voice lists
+  (`voiceSelection.test.ts`), but Odia and Bengali recognition and voices depend on the caller's browser and operating system
+  and were not tested on real devices. Where a browser has no Odia or Bengali voice, replies are shown as text, not read by an
+  unrelated voice; where it cannot recognise the language, the call says so instead of silently listening in English.
+  Speech recognition for Hinglish uses Hindi (`hi-IN`), so spoken Hinglish is transcribed in Devanagari and answered in Hindi.
 - **Real model quality.** The live-model tests use a fake Gemini, so they verify the plumbing, not Gemini's Odia or Bengali.
   Run `npm run eval:live` with your key before launch and have a native speaker read `eval-report.json`.
 - **Dialects and spelling variants.** Romanised Odia and Bengali are only lightly supported; Hinglish spelling varies widely.

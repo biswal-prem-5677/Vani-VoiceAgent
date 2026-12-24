@@ -1,9 +1,12 @@
 import type { SupportedLanguage } from '../types/index.ts';
+import { pickVoice, speechLangFor } from './voiceSelection.ts';
 
 export interface SpeechOptions {
   speed?: number;
   pitch?: number;
   volume?: number;
+  /** Called instead of speaking when the device has no voice for the language (the reply stays visible as text). */
+  onUnavailable?: (lang: SupportedLanguage) => void;
 }
 
 export interface SpeechController {
@@ -11,6 +14,8 @@ export interface SpeechController {
   stop: () => void;
   isSpeaking: () => boolean;
   hasOdiaVoiceSupport: () => boolean;
+  /** True when the device has a voice that can speak `lang`. */
+  hasVoiceSupport: (lang: SupportedLanguage) => boolean;
 }
 
 export function createSpeechController(): SpeechController {
@@ -36,11 +41,11 @@ export function createSpeechController(): SpeechController {
     speaking = false;
   };
 
-  const hasOdiaVoiceSupport = (): boolean => {
+  const hasVoiceSupport = (lang: SupportedLanguage): boolean => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
-    const voices = window.speechSynthesis.getVoices();
-    return voices.some(v => v.lang.toLowerCase().startsWith('or') || v.lang.toLowerCase().includes('oriya') || v.lang.toLowerCase().includes('odia'));
+    return pickVoice(window.speechSynthesis.getVoices(), lang) !== undefined;
   };
+  const hasOdiaVoiceSupport = (): boolean => hasVoiceSupport('or');
 
   const speak = (
     text: string,
@@ -70,48 +75,19 @@ export function createSpeechController(): SpeechController {
     const baseRate = options?.speed ?? 1.0;
     const basePitch = options?.pitch ?? 1.0;
 
-    switch (lang) {
-      case 'or':
-        // If native Odia is available in browser OS, use it; otherwise fallback to Hindi
-        utterance.lang = hasOdiaVoiceSupport() ? 'or-IN' : 'hi-IN';
-        utterance.rate = baseRate;
-        utterance.pitch = basePitch * 1.02;
-        break;
-      case 'hi':
-      case 'hinglish':
-        utterance.lang = 'hi-IN';
-        utterance.rate = baseRate;
-        utterance.pitch = basePitch;
-        break;
-      case 'bn':
-        utterance.lang = 'bn-IN';
-        utterance.rate = baseRate;
-        utterance.pitch = basePitch;
-        break;
-      case 'en':
-      default:
-        utterance.lang = 'en-IN';
-        utterance.rate = baseRate;
-        utterance.pitch = basePitch;
-        break;
+    // Use a voice that can actually speak this language. An unrelated Indian or English voice reading Odia or Bengali script
+    // produces silence or gibberish, so when nothing matches the reply stays on screen as text and the call carries on.
+    const voice = pickVoice(window.speechSynthesis.getVoices(), lang);
+    if (!voice) {
+      options?.onUnavailable?.(lang);
+      finish();
+      return;
     }
-
-    const voices = window.speechSynthesis.getVoices();
-    let preferredVoice: SpeechSynthesisVoice | undefined;
-
-    if (lang === 'or' && hasOdiaVoiceSupport()) {
-      preferredVoice = voices.find(v => v.lang.toLowerCase().startsWith('or'));
-    }
-
-    if (!preferredVoice) {
-      preferredVoice = voices.find(
-        v => v.lang.includes('IN') || v.lang.includes('hi') || v.name.includes('India')
-      );
-    }
-
-    if (preferredVoice) {
-      utterance.voice = preferredVoice;
-    }
+    utterance.voice = voice;
+    utterance.lang = voice.lang || speechLangFor(lang);
+    utterance.rate = baseRate;
+    utterance.pitch = basePitch;
+    utterance.volume = options?.volume ?? 1.0;
 
     utterance.onend = finish;
     utterance.onerror = finish;
@@ -135,5 +111,6 @@ export function createSpeechController(): SpeechController {
     stop,
     isSpeaking: () => speaking,
     hasOdiaVoiceSupport,
+    hasVoiceSupport,
   };
 }

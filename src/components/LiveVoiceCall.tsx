@@ -168,23 +168,29 @@ export const LiveVoiceCall: React.FC<LiveVoiceCallProps> = ({
   const recognitionRef = useRef<any>(null);
   const transcriptContainerRef = useRef<HTMLDivElement>(null);
 
-  // Check Odia voice support on mount
+  // Tell the caller which languages this device cannot speak aloud. Those replies are shown as text instead.
   useEffect(() => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      const checkOdia = () => {
-        const hasOdia = speechCtrl.hasOdiaVoiceSupport();
-        if (!hasOdia) {
-          setOdiaWarning(
-            'Notice: Browser speech synthesis does not include a native Odia (or-IN) voice. The agent will display native Odia text and use an Indian phonetic engine for spoken output. Typed Odia input is fully supported.'
-          );
-        } else {
-          setOdiaWarning(null);
-        }
+      const checkVoices = () => {
+        const missing = (
+          [
+            ['hi', 'Hindi'],
+            ['bn', 'Bengali'],
+            ['or', 'Odia'],
+          ] as const
+        )
+          .filter(([code]) => !speechCtrl.hasVoiceSupport(code))
+          .map(([, name]) => name);
+        setOdiaWarning(
+          missing.length > 0
+            ? `Notice: this device has no ${missing.join(' or ')} voice installed, so replies in ${missing.length > 1 ? 'those languages' : 'that language'} are shown as text only and are not read aloud. Speaking and typing still work normally.`
+            : null
+        );
       };
-      checkOdia();
-      window.speechSynthesis.onvoiceschanged = checkOdia;
+      checkVoices();
+      window.speechSynthesis.onvoiceschanged = checkVoices;
       return () => {
-        if (window.speechSynthesis.onvoiceschanged === checkOdia) {
+        if (window.speechSynthesis.onvoiceschanged === checkVoices) {
           window.speechSynthesis.onvoiceschanged = null;
         }
       };
@@ -328,10 +334,18 @@ export const LiveVoiceCall: React.FC<LiveVoiceCallProps> = ({
         return;
       }
 
-      consecutiveErrorsRef.current += 1;
-      if (errorCode === 'language-not-supported' && recognitionRef.current) {
-        recognitionRef.current.lang = 'en-IN';
+      if (errorCode === 'language-not-supported') {
+        // Do not silently fall back to English: an Odia or Bengali caller would be transcribed as English gibberish.
+        shouldListenRef.current = false;
+        clearRestartTimer();
+        const languageName = SUPPORTED_LANGUAGES[activeLanguageRef.current]?.name || 'this language';
+        setMicErrorNotice(
+          `This browser cannot recognise ${languageName} speech. Switch to Hindi or English for voice input, or continue by typing your messages below.`
+        );
+        return;
       }
+
+      consecutiveErrorsRef.current += 1;
 
       if (consecutiveErrorsRef.current >= 5) {
         shouldListenRef.current = false;
