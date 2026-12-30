@@ -38,6 +38,8 @@ export const ConsentRequestSchema = z.object({
   consented: z.boolean(),
   retentionDays: z.union([z.literal(0), z.literal(7), z.literal(30), z.literal(90)]),
   tenantId: z.string().trim().min(1).max(80).optional(),
+  /** Language the consent notice was shown in (evidence that consent was requested in a language the caller chose). */
+  noticeLanguage: z.enum(['en', 'hi', 'or', 'bn', 'hinglish']).optional(),
 });
 
 export const SupportTicketSchema = z.object({

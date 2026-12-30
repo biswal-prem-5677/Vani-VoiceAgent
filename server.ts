@@ -389,6 +389,7 @@ ensureColumn('handoff_tickets', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('appointments', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('appointments', 'slot_key', 'TEXT');
 ensureColumn('appointments', 'doctor_key', 'TEXT');
+ensureColumn('consent_records', 'notice_language', 'TEXT');
 ensureColumn('turn_events', 'prompt_tokens', 'INTEGER');
 ensureColumn('turn_events', 'output_tokens', 'INTEGER');
 ensureColumn('pending_actions', 'created_request_id', 'TEXT');
@@ -2399,12 +2400,12 @@ app.post('/api/consent', requireAuthenticated, (req: AuthenticatedRequest, res) 
     return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid consent payload.' });
   }
 
-  const { consented, retentionDays, tenantId } = parsed.data;
+  const { consented, retentionDays, tenantId, noticeLanguage } = parsed.data;
   const sessionId = req.authUser!.sessionId;
 
   db.prepare(
-    'INSERT OR REPLACE INTO consent_records (session_id, tenant_id, consented, retention_days, updated_at) VALUES (?, ?, ?, ?, ?)'
-  ).run(sessionId, tenantId || null, consented ? 1 : 0, retentionDays, Date.now());
+    'INSERT OR REPLACE INTO consent_records (session_id, tenant_id, consented, retention_days, updated_at, notice_language) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(sessionId, tenantId || null, consented ? 1 : 0, retentionDays, Date.now(), noticeLanguage || null);
 
   // Immediately purge any stored logs for this session if consent denied or zero retention selected
   if (!consented || retentionDays === 0) {

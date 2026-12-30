@@ -39,3 +39,12 @@
   - Role edits and revocations increment `token_version` so stale Bearer tokens fail immediately (`401`).
   - HTTP structured logs recursively scrub `Authorization`, Bearer tokens, JWTs, Google API keys, passwords, and webhook secrets; `/api/health` exposes minimal `{ status, timestamp }` readiness while DB counts/system metrics/model names require admin authentication.
   - Strict `Content-Security-Policy` headers enforce `object-src 'none'`, `base-uri 'self'`, and configurable `frame-ancestors`.
+
+
+## Consent notice language
+
+The consent banner (`ConsentBanner.tsx`, text in `consentText.ts`) opens in the browser's language (Hindi, Odia, Bengali or
+English) and lets the caller switch between English, Hindi, Odia, Bengali and Hinglish before deciding. The language the
+notice was shown in is sent with the consent (`noticeLanguage`) and stored in `consent_records.notice_language`, so there is
+evidence that consent was requested in a language the caller chose. The Hindi, Odia, Bengali and Hinglish wording was
+drafted for this project: have a native speaker and your legal adviser review it before real callers see it.
